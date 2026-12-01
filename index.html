@@ -636,6 +636,115 @@
     import { getFirestore, doc, getDoc, setDoc, updateDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
     // =========================================================
+    // 1. DECK CONSTANTS & ESTONIAN LABELS
+    // =========================================================
+    const SUITS = ['♠', '♥', '♦', '♣'];
+    const RANKS = [
+      { value: 6, label: '6' },
+      { value: 7, label: '7' },
+      { value: 8, label: '8' },
+      { value: 9, label: '9' },
+      { value: 10, label: '10' },
+      { value: 11, label: 'J' },
+      { value: 12, label: 'Q' },
+      { value: 13, label: 'K' },
+      { value: 14, label: 'A' }
+    ];
+    const SUIT_NAMES_ET = {
+      '♠': 'Poti',
+      '♥': 'Ärtu',
+      '♦': 'Ruutu',
+      '♣': 'Risti'
+    };
+
+    // =========================================================
+    // 2. WEB AUDIO SOUND EFFECTS SYNTHESIZER
+    // =========================================================
+    let audioCtx = null;
+    let soundEnabled = true;
+
+    function initAudio() {
+      try {
+        if (!audioCtx) {
+          const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+          if (AudioContextClass) {
+            audioCtx = new AudioContextClass();
+          }
+        }
+        if (audioCtx && audioCtx.state === 'suspended') {
+          audioCtx.resume();
+        }
+      } catch (e) {}
+    }
+
+    window.toggleSound = function () {
+      soundEnabled = !soundEnabled;
+      const btn = document.getElementById('btn-sound-toggle');
+      if (btn) {
+        btn.textContent = soundEnabled ? '🔊' : '🔇';
+      }
+      if (soundEnabled) {
+        initAudio();
+        playSound('card');
+      }
+    };
+
+    function playSound(type) {
+      if (!soundEnabled) return;
+      try {
+        initAudio();
+        if (!audioCtx) return;
+
+        const now = audioCtx.currentTime;
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+
+        if (type === 'card') {
+          osc.type = 'triangle';
+          osc.frequency.setValueAtTime(320, now);
+          osc.frequency.exponentialRampToValueAtTime(110, now + 0.075);
+          gain.gain.setValueAtTime(0.14, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
+          osc.start(now);
+          osc.stop(now + 0.085);
+        } else if (type === 'transfer') {
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(340, now);
+          osc.frequency.exponentialRampToValueAtTime(640, now + 0.16);
+          gain.gain.setValueAtTime(0.14, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.17);
+          osc.start(now);
+          osc.stop(now + 0.18);
+        } else if (type === 'bit') {
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(440, now);
+          osc.frequency.setValueAtTime(554.37, now + 0.07);
+          gain.gain.setValueAtTime(0.12, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+          osc.start(now);
+          osc.stop(now + 0.21);
+        } else if (type === 'win') {
+          const notes = [523.25, 659.25, 783.99, 1046.5];
+          notes.forEach((freq, idx) => {
+            const noteOsc = audioCtx.createOscillator();
+            const noteGain = audioCtx.createGain();
+            noteOsc.type = 'triangle';
+            noteOsc.connect(noteGain);
+            noteGain.connect(audioCtx.destination);
+            const t = now + idx * 0.1;
+            noteOsc.frequency.setValueAtTime(freq, t);
+            noteGain.gain.setValueAtTime(0.13, t);
+            noteGain.gain.exponentialRampToValueAtTime(0.001, t + 0.28);
+            noteOsc.start(t);
+            noteOsc.stop(t + 0.29);
+          });
+        }
+      } catch (e) {}
+    }
+
+    // =========================================================
     // 3. HYBRID MULTIPLAYER TRANSPORT (FIREBASE + WSS MQTT + LOCAL TAB)
     // =========================================================
     let db = null;
