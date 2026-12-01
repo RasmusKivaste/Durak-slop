@@ -177,6 +177,7 @@
 
     .target-slot-glow {
       box-shadow: 0 0 0 3px #38bdf8, 0 0 22px rgba(56, 189, 248, 0.75);
+      cursor: pointer;
     }
 
     @keyframes pulseGold {
@@ -757,6 +758,7 @@
     let broadcastChannel = null;
     let currentRoomData = null;
     let activeMqttTopic = null;
+    let joinHelloInterval = null;
 
     function getOrCreatePersistentClientId() {
       try {
@@ -787,7 +789,6 @@
     }
 
     async function initMultiplayerTransport() {
-      // 1. Setup BroadcastChannel for instant same-browser multi-tab support
       if (typeof BroadcastChannel !== 'undefined') {
         broadcastChannel = new BroadcastChannel('durak_estonia_sync_v1');
         broadcastChannel.onmessage = (event) => {
@@ -795,7 +796,6 @@
         };
       }
 
-      // 2. Try built-in Firebase first if environment config is present
       try {
         if (typeof __firebase_config !== 'undefined' && __firebase_config) {
           const firebaseConfig = JSON.parse(__firebase_config);
@@ -817,7 +817,6 @@
         console.warn("Firebase polnud saadaval, lülitan ümber pilve-releele:", err);
       }
 
-      // 3. Universal WSS MQTT Relay (works 100% locally on file://, Netlify, VS Code Live Server, etc.)
       transportMode = 'mqtt';
       await connectMqttRelay();
     }
@@ -868,7 +867,6 @@
           } catch (e) {}
         });
 
-        // Never block UI if network is slow
         setTimeout(() => {
           if (!settled) {
             settled = true;
@@ -881,16 +879,69 @@
 
     function publishRoomPacket(roomCode, packet) {
       const topic = `durak-estonia-club/rooms/${roomCode}`;
+      const fullPacket = { ...packet, roomCode };
       if (mqttClient && mqttClient.connected) {
-        mqttClient.publish(topic, JSON.stringify(packet), { qos: 1 });
+        mqttClient.publish(topic, JSON.stringify(fullPacket), { qos: 1 });
       }
       if (broadcastChannel) {
-        broadcastChannel.postMessage({ ...packet, roomCode });
+        broadcastChannel.postMessage(fullPacket);
       }
     }
 
-    // Firestore collection helper strictly obeying Rule 1:
-    // /artifacts/{appId}/public/data/rooms/{roomCode}
+    function handleIncomingRelayMessage(msg) {
+      if (!msg || !currentRoomCode || msg.roomCode !== currentRoomCode) return;
+      const myId = getLocalPlayerId();
+
+      if (msg.type === 'HELLO_JOIN') {
+        if (currentRoomData && currentRoomData.hostId === myId) {
+          const joiningPlayer = msg.player;
+          if (!joiningPlayer || !joiningPlayer.id) return;
+
+          const existingIdx = currentRoomData.players.findIndex(p => p.id === joiningPlayer.id);
+          if (existingIdx !== -1) {
+            currentRoomData.players[existingIdx].name = joiningPlayer.name;
+          } else if (currentRoomData.status === 'lobby' && currentRoomData.players.length < 4) {
+            currentRoomData.players.push({
+              id: joiningPlayer.id,
+              name: joiningPlayer.name,
+              isAI: false
+            });
+            showToast(`${joiningPlayer.name} liitus lauaga!`, 'success');
+          }
+          currentRoomData.updatedAt = Date.now();
+          publishRoomPacket(currentRoomCode, { type: 'ROOM_STATE', roomData: currentRoomData });
+          onRoomSnapshotReceived(currentRoomData);
+        }
+      } else if (msg.type === 'ROOM_STATE') {
+        if (!msg.roomData) return;
+        if (joinHelloInterval) {
+          clearInterval(joinHelloInterval);
+          joinHelloInterval = null;
+        }
+        if (!currentRoomData || (msg.roomData.updatedAt || 0) >= (currentRoomData.updatedAt || 0)) {
+          currentRoomData = msg.roomData;
+          onRoomSnapshotReceived(currentRoomData);
+        }
+      } else if (msg.type === 'ACTION_REQUEST') {
+        if (currentRoomData && currentRoomData.hostId === myId && currentRoomData.gameState) {
+          const updated = applyGameAction(currentRoomData.gameState, msg.action);
+          if (updated) {
+            currentRoomData.gameState = updated;
+            currentRoomData.updatedAt = Date.now();
+            publishRoomPacket(currentRoomCode, { type: 'ROOM_STATE', roomData: currentRoomData });
+            onRoomSnapshotReceived(currentRoomData);
+          }
+        }
+      } else if (msg.type === 'PLAYER_LEFT') {
+        if (currentRoomData && currentRoomData.hostId === myId && msg.playerId !== myId) {
+          currentRoomData.players = currentRoomData.players.filter(p => p.id !== msg.playerId);
+          currentRoomData.updatedAt = Date.now();
+          publishRoomPacket(currentRoomCode, { type: 'ROOM_STATE', roomData: currentRoomData });
+          onRoomSnapshotReceived(currentRoomData);
+        }
+      }
+    }
+
     function getRoomDocRef(roomCode) {
       return doc(db, 'artifacts', appId, 'public', 'data', 'rooms', roomCode);
     }
@@ -901,14 +952,13 @@
     let appMode = 'menu'; // 'menu' | 'single' | 'multi'
     let currentRoomCode = null;
     let unsubscribeRoom = null;
-    let gameState = null; // Authoritative state object
+    let gameState = null;
     let selectedHandCardId = null;
     let selectedTargetPairIndex = null;
     let aiTimeout = null;
     let autoCollectTimeout = null;
     let lastTableCount = 0;
 
-    // Persistent player name via localStorage (wrapped safely)
     function getSavedPlayerName() {
       try {
         return localStorage.getItem('durak_player_name') || '';
@@ -1022,6 +1072,20 @@
     // =========================================================
     // 6. DECK & CORE DURAK ENGINE LOGIC
     // =========================================================
+    function getCryptoRandomInt(maxExclusive) {
+      if (window.crypto && window.crypto.getRandomValues) {
+        const array = new Uint32Array(1);
+        const limit = Math.floor(0x100000000 / maxExclusive) * maxExclusive;
+        let rand;
+        do {
+          window.crypto.getRandomValues(array);
+          rand = array[0];
+        } while (rand >= limit);
+        return rand % maxExclusive;
+      }
+      return Math.floor(Math.random() * maxExclusive);
+    }
+
     function createShuffledDeck() {
       const deck = [];
       for (const suit of SUITS) {
@@ -1034,113 +1098,96 @@
           });
         }
       }
-      // Fisher-Yates shuffle
       for (let i = deck.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
+        const j = getCryptoRandomInt(i + 1);
         [deck[i], deck[j]] = [deck[j], deck[i]];
       }
       return deck;
     }
 
     function sortHand(cards, trumpSuit) {
+      const suitOrder = { '♠': 0, '♥': 1, '♣': 2, '♦': 3 };
       return [...cards].sort((a, b) => {
         const aTrump = a.suit === trumpSuit ? 1 : 0;
         const bTrump = b.suit === trumpSuit ? 1 : 0;
         if (aTrump !== bTrump) return aTrump - bTrump;
-        if (a.suit !== b.suit) return SUITS.indexOf(a.suit) - SUITS.indexOf(b.suit);
+        if (a.suit !== b.suit) return suitOrder[a.suit] - suitOrder[b.suit];
         return a.rank - b.rank;
       });
     }
 
-    function getActivePlayerIndices(state) {
-      return state.players
-        .map((p, idx) => ({ p, idx }))
-        .filter(({ p }) => !p.finished)
-        .map(({ idx }) => idx);
-    }
-
-    function getNextActiveIndex(state, fromIndex) {
-      const total = state.players.length;
-      for (let step = 1; step <= total; step++) {
-        const idx = (fromIndex + step) % total;
-        if (!state.players[idx].finished) {
-          return idx;
-        }
-      }
-      return fromIndex;
-    }
-
-    function initializeNewMatchState(playersList, allowTransfer = true) {
+    function createInitialGameState(playersList, allowTransfer = true) {
       const deck = createShuffledDeck();
-      const players = playersList.map(p => ({
-        id: p.id,
-        name: p.name,
-        isBot: !!p.isBot,
-        hand: [],
-        finished: false,
-        finishOrder: null,
-        chatMessage: null,
-        chatTimestamp: 0
-      }));
-
-      // Deal 6 cards to each player
-      for (let r = 0; r < 6; r++) {
-        for (let i = 0; i < players.length; i++) {
-          if (deck.length > 0) {
-            players[i].hand.push(deck.pop());
-          }
-        }
-      }
-
-      // Bottom card of remaining deck is face-up Trump
       const trumpCard = deck[0];
       const trumpSuit = trumpCard.suit;
 
-      // Sort each player's hand
-      players.forEach(p => {
-        p.hand = sortHand(p.hand, trumpSuit);
+      const initializedPlayers = playersList.map(p => {
+        const hand = [];
+        for (let i = 0; i < 6; i++) {
+          if (deck.length > 0) {
+            hand.push(deck.pop());
+          }
+        }
+        return {
+          id: p.id,
+          name: p.name,
+          isAI: !!p.isAI,
+          hand: sortHand(hand, trumpSuit),
+          outOrder: null
+        };
       });
 
-      // Find player with lowest trump card to attack first
-      let firstAttackerIndex = 0;
-      let lowestTrumpRank = 99;
-      players.forEach((p, idx) => {
+      // Find player with lowest trump card to start
+      let startingAttackerIdx = 0;
+      let lowestTrumpRank = Infinity;
+      initializedPlayers.forEach((p, idx) => {
         p.hand.forEach(c => {
           if (c.suit === trumpSuit && c.rank < lowestTrumpRank) {
             lowestTrumpRank = c.rank;
-            firstAttackerIndex = idx;
+            startingAttackerIdx = idx;
           }
         });
       });
 
-      const defenderIndex = (firstAttackerIndex + 1) % players.length;
-      const defenderInitialCards = players[defenderIndex].hand.length;
+      const defenderIdx = (startingAttackerIdx + 1) % initializedPlayers.length;
 
       return {
-        status: 'playing', // 'lobby' | 'playing' | 'finished'
-        allowTransfer,
+        phase: 'playing',
+        allowTransfer: !!allowTransfer,
         deck,
-        trumpCard,
         trumpSuit,
+        trumpCard,
         discardCount: 0,
-        players,
-        attackerIndex: firstAttackerIndex,
-        defenderIndex,
-        table: [], // Array of { attack: card, defense: card | null, attackerId: string }
-        boutMaxCards: Math.min(5, defenderInitialCards), // First bout max 5 cards
-        firstBoutCompleted: false,
+        players: initializedPlayers,
+        attackerIndex: startingAttackerIdx,
+        defenderIndex: defenderIdx,
         defenderTaking: false,
-        attackerPassed: false, // Track if attacker confirmed "Bit" or "Lõpeta viskamine"
-        durakPlayerId: null,
-        isDraw: false,
+        passedPlayers: [],
+        boutInitialDefenderCards: initializedPlayers[defenderIdx].hand.length,
+        table: [],
+        loserId: null,
+        lastActionText: `${initializedPlayers[startingAttackerIdx].name} alustab rünnakut!`,
+        lastChat: null,
         updatedAt: Date.now()
       };
     }
 
     // =========================================================
-    // 7. RULE VALIDATION HELPERS
+    // 7. DURAK RULE VALIDATORS & STATE TRANSITIONS
     // =========================================================
+    function getNextActivePlayerIndex(state, fromIndex) {
+      const total = state.players.length;
+      for (let step = 1; step <= total; step++) {
+        const idx = (fromIndex + step) % total;
+        if (state.players[idx].hand.length > 0) {
+          return idx;
+        }
+      }
+      return -1;
+    }
+
     function canBeatCard(attackCard, defenseCard, trumpSuit) {
+      if (!attackCard || !defenseCard) return false;
       if (defenseCard.suit === attackCard.suit) {
         return defenseCard.rank > attackCard.rank;
       }
@@ -1152,1289 +1199,1005 @@
 
     function getTableRanks(table) {
       const ranks = new Set();
-      table.forEach(pair => {
-        ranks.add(pair.attack.rank);
+      for (const pair of table) {
+        if (pair.attack) ranks.add(pair.attack.rank);
         if (pair.defense) ranks.add(pair.defense.rank);
-      });
+      }
       return ranks;
     }
 
-    function canTransferWithCard(state, playerIndex, card) {
-      if (!state.allowTransfer) return false;
-      if (playerIndex !== state.defenderIndex) return false;
+    function canTransferWithCard(state, playerId, card) {
+      if (!state || state.phase !== 'playing' || !state.allowTransfer) return false;
+      const defender = state.players[state.defenderIndex];
+      if (!defender || defender.id !== playerId) return false;
       if (state.defenderTaking) return false;
       if (state.table.length === 0) return false;
 
-      // 1. No cards on the table can be defended yet
-      const anyDefended = state.table.some(pair => pair.defense !== null);
-      if (anyDefended) return false;
+      // Defender cannot have defended any card yet in this bout
+      if (state.table.some(pair => pair.defense !== null)) return false;
 
-      // 2. All cards on table must match this card's rank
-      const tableRank = state.table[0].attack.rank;
-      if (card.rank !== tableRank) return false;
+      // All attack cards on table must share the exact same rank as the transfer card
+      if (!state.table.every(pair => pair.attack.rank === card.rank)) return false;
 
-      // 3. Next active player (new defender) must have enough cards to defend all (table.length + 1)
-      const nextDefenderIndex = getNextActiveIndex(state, state.defenderIndex);
-      if (nextDefenderIndex === state.defenderIndex) return false;
-      const nextDefenderCards = state.players[nextDefenderIndex].hand.length;
-      if (nextDefenderCards < state.table.length + 1) return false;
+      // Next active player must exist and have enough cards to cover all transferred cards
+      const nextDefIdx = getNextActivePlayerIndex(state, state.defenderIndex);
+      if (nextDefIdx === -1 || nextDefIdx === state.defenderIndex) return false;
 
-      return true;
+      const nextDefender = state.players[nextDefIdx];
+      const maxCardsAllowed = Math.min(6, nextDefender.hand.length);
+      return maxCardsAllowed >= state.table.length + 1;
     }
 
-    function canAttackWithCard(state, playerIndex, card) {
-      if (state.status !== 'playing') return false;
-      if (playerIndex === state.defenderIndex) return false;
-
-      // In 2-player, only attackerIndex can attack. In 3-4 player, any non-defender can throw in once 1st card is played.
-      if (state.table.length === 0) {
-        if (playerIndex !== state.attackerIndex) return false;
-      }
-
-      // Check bout max cards limit
-      if (state.table.length >= state.boutMaxCards) return false;
-
-      // Check defender still has enough cards to cover undefended + new attack
-      const undefendedCount = state.table.filter(p => !p.defense).length;
-      const defenderHandCount = state.players[state.defenderIndex].hand.length;
-      if (undefendedCount + 1 > defenderHandCount) return false;
-
-      // First card on table can be anything
-      if (state.table.length === 0) return true;
-
-      // Subsequent cards must match a rank already on the table
-      const tableRanks = getTableRanks(state.table);
-      return tableRanks.has(card.rank);
-    }
-
-    function canDefendWithCard(state, playerIndex, card, targetPairIdx = null) {
-      if (state.status !== 'playing') return false;
-      if (playerIndex !== state.defenderIndex) return false;
+    function canDefendWithCard(state, playerId, card) {
+      if (!state || state.phase !== 'playing') return false;
+      const defender = state.players[state.defenderIndex];
+      if (!defender || defender.id !== playerId) return false;
       if (state.defenderTaking) return false;
 
-      const undefendedIndices = state.table
-        .map((p, idx) => (!p.defense ? idx : -1))
-        .filter(idx => idx !== -1);
-
-      if (undefendedIndices.length === 0) return false;
-
-      if (targetPairIdx !== null && undefendedIndices.includes(targetPairIdx)) {
-        return canBeatCard(state.table[targetPairIdx].attack, card, state.trumpSuit);
-      }
-
-      return undefendedIndices.some(idx =>
-        canBeatCard(state.table[idx].attack, card, state.trumpSuit)
-      );
+      return state.table.some(pair => pair.defense === null && canBeatCard(pair.attack, card, state.trumpSuit));
     }
 
-    function isCardPlayableByPlayer(state, playerIndex, card) {
-      if (playerIndex === state.defenderIndex) {
-        return canDefendWithCard(state, playerIndex, card) || canTransferWithCard(state, playerIndex, card);
-      } else {
-        return canAttackWithCard(state, playerIndex, card);
+    function canAttackWithCard(state, playerId, card) {
+      if (!state || state.phase !== 'playing') return false;
+      const defender = state.players[state.defenderIndex];
+      if (!defender || defender.id === playerId) return false;
+
+      const player = state.players.find(p => p.id === playerId);
+      if (!player || player.hand.length === 0) return false;
+
+      // If table is empty, only the primary attacker may start
+      if (state.table.length === 0) {
+        return state.players[state.attackerIndex].id === playerId;
       }
+
+      // Enforce maximum bout attack limit (first bout max 5 if initial was 6, otherwise max 6)
+      const isFirstBout = state.discardCount === 0 && state.deck.length === 36 - state.players.length * 6;
+      const maxBoutLimit = isFirstBout ? 5 : 6;
+      const maxAttacks = Math.min(maxBoutLimit, state.boutInitialDefenderCards);
+      if (state.table.length >= maxAttacks) return false;
+
+      // Cannot exceed defender's current remaining hand with undefended cards
+      const undefendedCount = state.table.filter(p => p.defense === null).length;
+      if (undefendedCount >= defender.hand.length) return false;
+
+      // Rank must match a rank already present on the table
+      return getTableRanks(state.table).has(card.rank);
     }
 
-    // =========================================================
-    // 8. STATE MUTATION ACTIONS (PURE LOGIC + SYNC)
-    // =========================================================
-    async function commitStateUpdate(newState) {
-      newState.updatedAt = Date.now();
-      gameState = newState;
-
-      if (appMode === 'single') {
-        renderGameUI();
-        scheduleBotOrAutoActions();
-      } else if (appMode === 'multi' && currentRoomCode) {
-        if (transportMode === 'firebase' && db) {
-          try {
-            await updateDoc(getRoomDocRef(currentRoomCode), {
-              gameState: newState
-            });
-          } catch (err) {
-            console.error("Failed to sync state:", err);
-            showToast("Ühenduse viga käigu salvestamisel", "error");
-          }
-        } else if (transportMode === 'mqtt') {
-          if (currentRoomData) {
-            currentRoomData.gameState = newState;
-            currentRoomData.status = newState.status === 'finished' ? 'playing' : newState.status;
-          }
-          renderGameUI();
-          scheduleBotOrAutoActions();
-          publishRoomPacket(currentRoomCode, {
-            type: 'ROOM_STATE',
-            senderId: getLocalPlayerId(),
-            roomData: currentRoomData
-          });
-        }
+    function isCardPlayableForPlayer(state, playerId, card) {
+      if (!state || state.phase !== 'playing') return false;
+      const defender = state.players[state.defenderIndex];
+      if (defender && defender.id === playerId) {
+        return canDefendWithCard(state, playerId, card) || canTransferWithCard(state, playerId, card);
       }
+      return canAttackWithCard(state, playerId, card);
     }
 
-    function performAttack(playerIndex, cardId) {
-      const state = structuredClone(gameState);
-      const player = state.players[playerIndex];
-      const cardIdx = player.hand.findIndex(c => c.id === cardId);
-      if (cardIdx === -1) return false;
-
-      const card = player.hand[cardIdx];
-      if (!canAttackWithCard(state, playerIndex, card)) return false;
-
-      player.hand.splice(cardIdx, 1);
-      state.table.push({
-        attack: card,
-        defense: null,
-        attackerId: player.id
+    function getActiveNonDefendersWithLegalMoves(state) {
+      const defenderId = state.players[state.defenderIndex].id;
+      return state.players.filter(p => {
+        if (p.id === defenderId || p.hand.length === 0) return false;
+        return p.hand.some(c => canAttackWithCard(state, p.id, c));
       });
-      state.attackerPassed = false;
-
-      selectedHandCardId = null;
-      selectedTargetPairIndex = null;
-      playSound('card');
-
-      // Check if game ended immediately (deck empty & players out)
-      if (checkImmediateEmptyDeckWin(state)) {
-        commitStateUpdate(state);
-        return true;
-      }
-
-      commitStateUpdate(state);
-      return true;
     }
 
-    function performDefend(playerIndex, cardId, preferredPairIdx = null) {
-      const state = structuredClone(gameState);
-      const player = state.players[playerIndex];
-      const cardIdx = player.hand.findIndex(c => c.id === cardId);
-      if (cardIdx === -1) return false;
-
-      const card = player.hand[cardIdx];
-      const undefendedIndices = state.table
-        .map((p, idx) => (!p.defense ? idx : -1))
-        .filter(idx => idx !== -1);
-
-      let chosenIdx = -1;
-      if (preferredPairIdx !== null && undefendedIndices.includes(preferredPairIdx)) {
-        if (canBeatCard(state.table[preferredPairIdx].attack, card, state.trumpSuit)) {
-          chosenIdx = preferredPairIdx;
+    function markEmptyHandPlayersOut(state) {
+      if (state.deck.length > 0) return;
+      let nextOrder = state.players.reduce((max, p) => Math.max(max, p.outOrder || 0), 0) + 1;
+      state.players.forEach(p => {
+        if (p.hand.length === 0 && p.outOrder === null) {
+          p.outOrder = nextOrder++;
         }
-      }
-      if (chosenIdx === -1) {
-        chosenIdx = undefendedIndices.find(idx =>
-          canBeatCard(state.table[idx].attack, card, state.trumpSuit)
-        ) ?? -1;
-      }
-
-      if (chosenIdx === -1) return false;
-
-      player.hand.splice(cardIdx, 1);
-      state.table[chosenIdx].defense = card;
-      state.attackerPassed = false;
-
-      selectedHandCardId = null;
-      selectedTargetPairIndex = null;
-      playSound('card');
-
-      if (checkImmediateEmptyDeckWin(state)) {
-        commitStateUpdate(state);
-        return true;
-      }
-
-      commitStateUpdate(state);
-      return true;
-    }
-
-    function performTransfer(playerIndex, cardId) {
-      const state = structuredClone(gameState);
-      const player = state.players[playerIndex];
-      const cardIdx = player.hand.findIndex(c => c.id === cardId);
-      if (cardIdx === -1) return false;
-
-      const card = player.hand[cardIdx];
-      if (!canTransferWithCard(state, playerIndex, card)) return false;
-
-      // Play card onto the attack row
-      player.hand.splice(cardIdx, 1);
-      state.table.push({
-        attack: card,
-        defense: null,
-        attackerId: player.id
       });
+    }
 
-      // Shift attacker & defender roles forward!
-      const oldDefenderIndex = state.defenderIndex;
-      const newDefenderIndex = getNextActiveIndex(state, oldDefenderIndex);
-
-      state.attackerIndex = oldDefenderIndex;
-      state.defenderIndex = newDefenderIndex;
-      state.attackerPassed = false;
-
-      // Update bout max cards based on new defender's hand
-      const maxCap = state.firstBoutCompleted ? 6 : 5;
-      state.boutMaxCards = Math.min(maxCap, state.players[newDefenderIndex].hand.length);
-
-      selectedHandCardId = null;
-      selectedTargetPairIndex = null;
-      playSound('transfer');
-
-      if (checkImmediateEmptyDeckWin(state)) {
-        commitStateUpdate(state);
+    function checkAndHandleEndOfGame(state) {
+      markEmptyHandPlayersOut(state);
+      const remaining = state.players.filter(p => p.hand.length > 0);
+      if (state.deck.length === 0 && remaining.length <= 1) {
+        state.phase = 'finished';
+        if (remaining.length === 1) {
+          state.loserId = remaining[0].id;
+          state.lastActionText = `Mäng läbi! Durak on ${remaining[0].name}!`;
+        } else {
+          state.loserId = null;
+          state.lastActionText = `Mäng läbi! Viik!`;
+        }
         return true;
       }
-
-      commitStateUpdate(state);
-      return true;
+      return false;
     }
 
-    function performDeclareTake(playerIndex) {
-      const state = structuredClone(gameState);
-      if (playerIndex !== state.defenderIndex) return;
-      if (state.table.length === 0) return;
-      if (state.defenderTaking) return;
-
-      state.defenderTaking = true;
-      state.attackerPassed = false;
-      selectedHandCardId = null;
-      selectedTargetPairIndex = null;
-      playSound('card');
-      commitStateUpdate(state);
-    }
-
-    function performFinishBout() {
-      const state = structuredClone(gameState);
-      if (state.table.length === 0) return;
+    function resolveBout(state) {
+      const allTableCards = [];
+      for (const pair of state.table) {
+        if (pair.attack) allTableCards.push(pair.attack);
+        if (pair.defense) allTableCards.push(pair.defense);
+      }
 
       const wasTaking = state.defenderTaking;
       const oldAttackerIdx = state.attackerIndex;
       const oldDefenderIdx = state.defenderIndex;
 
       if (wasTaking) {
-        // Move all table cards into defender's hand
-        state.table.forEach(pair => {
-          state.players[oldDefenderIdx].hand.push(pair.attack);
-          if (pair.defense) state.players[oldDefenderIdx].hand.push(pair.defense);
-        });
-        playSound('card');
+        state.players[oldDefenderIdx].hand.push(...allTableCards);
+        state.players[oldDefenderIdx].hand = sortHand(state.players[oldDefenderIdx].hand, state.trumpSuit);
+        state.lastActionText = `${state.players[oldDefenderIdx].name} võttis ${allTableCards.length} kaarti üles.`;
       } else {
-        // All cards defended -> Discard ("Bit")
-        state.table.forEach(pair => {
-          state.discardCount += 1 + (pair.defense ? 1 : 0);
-        });
-        state.firstBoutCompleted = true;
-        playSound('bit');
+        state.discardCount += allTableCards.length;
+        state.lastActionText = `Bit! ${allTableCards.length} kaarti läks prügikasti.`;
       }
 
       state.table = [];
       state.defenderTaking = false;
-      state.attackerPassed = false;
+      state.passedPlayers = [];
 
-      // Refill hands up to 6 in strict order: primary attacker first, others clockwise, defender LAST
-      const drawOrder = [];
-      drawOrder.push(oldAttackerIdx);
-      for (let i = 1; i < state.players.length; i++) {
-        const idx = (oldAttackerIdx + i) % state.players.length;
-        if (idx !== oldDefenderIdx) drawOrder.push(idx);
-      }
-      drawOrder.push(oldDefenderIdx);
-
-      for (const pIdx of drawOrder) {
-        const p = state.players[pIdx];
-        while (p.hand.length < 6 && state.deck.length > 0) {
-          // Draw from top of deck (end of array); trumpCard at index 0 is drawn last
-          p.hand.push(state.deck.pop());
-        }
-        p.hand = sortHand(p.hand, state.trumpSuit);
-      }
-
-      // Check winners & Durak if deck is empty
-      if (state.deck.length === 0) {
-        let finishedCount = state.players.filter(p => p.finished).length;
-        state.players.forEach(p => {
-          if (!p.finished && p.hand.length === 0) {
-            p.finished = true;
-            finishedCount++;
-            p.finishOrder = finishedCount;
-          }
-        });
-
-        const remainingPlayers = state.players.filter(p => !p.finished);
-        if (remainingPlayers.length <= 1) {
-          state.status = 'finished';
-          if (remainingPlayers.length === 1) {
-            state.durakPlayerId = remainingPlayers[0].id;
-            state.isDraw = false;
-          } else {
-            state.durakPlayerId = null;
-            state.isDraw = true;
-          }
-          playSound('win');
-          commitStateUpdate(state);
-          return;
+      // Refill hands in strict Durak order: primary attacker -> co-attackers clockwise -> defender last
+      const refillOrder = [oldAttackerIdx];
+      const total = state.players.length;
+      for (let step = 1; step < total; step++) {
+        const idx = (oldAttackerIdx + step) % total;
+        if (idx !== oldDefenderIdx) {
+          refillOrder.push(idx);
         }
       }
+      refillOrder.push(oldDefenderIdx);
 
-      // Determine next attacker & defender
+      for (const pIdx of refillOrder) {
+        const plr = state.players[pIdx];
+        while (plr.hand.length < 6 && state.deck.length > 0) {
+          plr.hand.push(state.deck.pop());
+        }
+        plr.hand = sortHand(plr.hand, state.trumpSuit);
+      }
+
+      if (checkAndHandleEndOfGame(state)) {
+        return state;
+      }
+
+      // Advance attacker and defender
       let nextAttackerIdx;
       if (wasTaking) {
-        // Defender took cards -> skips their attack turn, next active player after defender attacks
-        nextAttackerIdx = getNextActiveIndex(state, oldDefenderIdx);
+        nextAttackerIdx = getNextActivePlayerIndex(state, oldDefenderIdx);
       } else {
-        // Defender successfully defended -> defender becomes next attacker (or next active if defender just finished)
-        nextAttackerIdx = !state.players[oldDefenderIdx].finished
+        nextAttackerIdx = state.players[oldDefenderIdx].hand.length > 0
           ? oldDefenderIdx
-          : getNextActiveIndex(state, oldDefenderIdx);
+          : getNextActivePlayerIndex(state, oldDefenderIdx);
       }
 
-      const nextDefenderIdx = getNextActiveIndex(state, nextAttackerIdx);
+      const nextDefenderIdx = getNextActivePlayerIndex(state, nextAttackerIdx);
+      if (nextAttackerIdx === -1 || nextDefenderIdx === -1 || nextAttackerIdx === nextDefenderIdx) {
+        checkAndHandleEndOfGame(state);
+        return state;
+      }
+
       state.attackerIndex = nextAttackerIdx;
       state.defenderIndex = nextDefenderIdx;
-
-      const maxCap = state.firstBoutCompleted ? 6 : 5;
-      state.boutMaxCards = Math.min(maxCap, state.players[nextDefenderIdx].hand.length);
-
-      selectedHandCardId = null;
-      selectedTargetPairIndex = null;
-      commitStateUpdate(state);
+      state.boutInitialDefenderCards = state.players[nextDefenderIdx].hand.length;
+      return state;
     }
 
-    function checkImmediateEmptyDeckWin(state) {
-      if (state.deck.length > 0) return false;
-      let finishedCount = state.players.filter(p => p.finished).length;
-      state.players.forEach(p => {
-        if (!p.finished && p.hand.length === 0) {
-          p.finished = true;
-          finishedCount++;
-          p.finishOrder = finishedCount;
-        }
-      });
+    function applyGameAction(prevState, action) {
+      if (!prevState || !action) return null;
+      const state = JSON.parse(JSON.stringify(prevState));
 
-      const remaining = state.players.filter(p => !p.finished);
-      if (remaining.length <= 1) {
-        // Clear any leftover table cards into discard
-        state.table = [];
-        state.status = 'finished';
-        if (remaining.length === 1) {
-          state.durakPlayerId = remaining[0].id;
-          state.isDraw = false;
-        } else {
-          state.durakPlayerId = null;
-          state.isDraw = true;
-        }
-        playSound('win');
-        return true;
-      }
-      return false;
-    }
-
-    // =========================================================
-    // 9. SMART AI BOT OPPONENT (SINGLE PLAYER)
-    // =========================================================
-    function scheduleBotOrAutoActions() {
-      if (aiTimeout) clearTimeout(aiTimeout);
-      if (autoCollectTimeout) clearTimeout(autoCollectTimeout);
-      if (!gameState || gameState.status !== 'playing') return;
-
-      const localId = getLocalPlayerId();
-      const localIdx = gameState.players.findIndex(p => p.id === localId);
-
-      // Auto-collect if defender declared "Võtan üles" and NO attackers have any legal cards left to throw in
-      if (gameState.defenderTaking) {
-        const anyAttackerCanThrow = gameState.players.some((p, idx) => {
-          if (idx === gameState.defenderIndex || p.finished) return false;
-          return p.hand.some(c => canAttackWithCard(gameState, idx, c));
-        });
-
-        if (!anyAttackerCanThrow) {
-          autoCollectTimeout = setTimeout(() => {
-            if (gameState && gameState.status === 'playing' && gameState.defenderTaking) {
-              performFinishBout();
-            }
-          }, 1150);
-          return;
-        }
+      if (action.type === 'QUICK_CHAT') {
+        const sender = state.players.find(p => p.id === action.playerId);
+        if (!sender) return null;
+        state.lastChat = {
+          senderId: sender.id,
+          senderName: sender.name,
+          text: String(action.text || '').slice(0, 40),
+          ts: Date.now()
+        };
+        state.updatedAt = Date.now();
+        return state;
       }
 
-      if (appMode !== 'single') return;
+      if (state.phase !== 'playing') return null;
 
-      const botIdx = gameState.players.findIndex(p => p.isBot);
-      if (botIdx === -1) return;
-      const bot = gameState.players[botIdx];
+      const playerIdx = state.players.findIndex(p => p.id === action.playerId);
+      if (playerIdx === -1) return null;
+      const player = state.players[playerIdx];
+      const defender = state.players[state.defenderIndex];
 
-      // Determine if Bot needs to act
-      const isBotDefender = gameState.defenderIndex === botIdx;
-      const undefendedPairs = gameState.table.filter(p => !p.defense);
+      if (action.type === 'PLAY_CARD') {
+        const cardIdx = player.hand.findIndex(c => c.id === action.cardId);
+        if (cardIdx === -1) return null;
+        const card = player.hand[cardIdx];
 
-      // Case A: Bot is Defender and there are undefended cards (and bot hasn't already pressed Take)
-      if (isBotDefender && undefendedPairs.length > 0 && !gameState.defenderTaking) {
-        aiTimeout = setTimeout(() => {
-          if (!gameState || gameState.status !== 'playing') return;
-          runBotDefenseOrTransfer(botIdx);
-        }, 850);
-        return;
-      }
+        // DEFENDER PLAY
+        if (player.id === defender.id) {
+          const canTransfer = canTransferWithCard(state, player.id, card);
+          const canDefend = canDefendWithCard(state, player.id, card);
 
-      // Case B: Bot is Attacker (and either table is empty, or all cards are defended, or human defender is taking)
-      if (!isBotDefender && (gameState.table.length === 0 || undefendedPairs.length === 0 || gameState.defenderTaking)) {
-        aiTimeout = setTimeout(() => {
-          if (!gameState || gameState.status !== 'playing') return;
-          runBotAttackOrEnd(botIdx);
-        }, 850);
-      }
-    }
+          const preferTransfer =
+            canTransfer &&
+            (action.forceTransfer === true || (!canDefend && action.targetPairIndex === null) || (canTransfer && action.targetPairIndex === null));
 
-    function runBotDefenseOrTransfer(botIdx) {
-      const bot = gameState.players[botIdx];
-      const trump = gameState.trumpSuit;
+          if (preferTransfer) {
+            player.hand.splice(cardIdx, 1);
+            state.table.push({ attack: card, defense: null });
 
-      // 1. Check if Bot can strategically Transfer ("Edasisaatmine")
-      // Bot prefers transferring if it saves a trump card or avoids taking heavy cards
-      const transferCard = bot.hand.find(c => canTransferWithCard(gameState, botIdx, c));
-      if (transferCard) {
-        // Don't waste a high trump to transfer unless table already has 2+ cards
-        if (transferCard.suit !== trump || gameState.table.length >= 2 || bot.hand.length <= 3) {
-          performTransfer(botIdx, transferCard.id);
-          return;
-        }
-      }
+            const oldDefIdx = state.defenderIndex;
+            const newDefIdx = getNextActivePlayerIndex(state, oldDefIdx);
+            state.attackerIndex = oldDefIdx;
+            state.defenderIndex = newDefIdx;
+            state.boutInitialDefenderCards = state.players[newDefIdx].hand.length;
+            state.passedPlayers = [];
+            state.lastActionText = `${player.name} saatis rünnaku edasi mängijale ${state.players[newDefIdx].name}! 🔄`;
+            state.updatedAt = Date.now();
 
-      // 2. Otherwise try to defend the first undefended card with the cheapest valid card
-      const targetIdx = gameState.table.findIndex(p => !p.defense);
-      if (targetIdx === -1) return;
-      const attackCard = gameState.table[targetIdx].attack;
+            checkAndHandleEndOfGame(state);
+            return state;
+          }
 
-      const validDefenders = bot.hand
-        .filter(c => canBeatCard(attackCard, c, trump))
-        .sort((a, b) => {
-          const aScore = (a.suit === trump ? 100 : 0) + a.rank;
-          const bScore = (b.suit === trump ? 100 : 0) + b.rank;
-          return aScore - bScore;
-        });
-
-      if (validDefenders.length > 0) {
-        const chosen = validDefenders[0];
-        // Late-game / early-game heuristic: don't burn Ace of Trumps on a single 6 if deck is still large
-        if (chosen.suit === trump && chosen.rank >= 13 && gameState.deck.length > 12 && gameState.table.length === 1) {
-          performDeclareTake(botIdx);
-          return;
-        }
-        performDefend(botIdx, chosen.id, targetIdx);
-      } else {
-        performDeclareTake(botIdx);
-      }
-    }
-
-    function runBotAttackOrEnd(botIdx) {
-      const bot = gameState.players[botIdx];
-      const trump = gameState.trumpSuit;
-
-      // Find all legal attack cards sorted cheapest first (non-trumps first)
-      const legalAttacks = bot.hand
-        .filter(c => canAttackWithCard(gameState, botIdx, c))
-        .sort((a, b) => {
-          const aScore = (a.suit === trump ? 100 : 0) + a.rank;
-          const bScore = (b.suit === trump ? 100 : 0) + b.rank;
-          return aScore - bScore;
-        });
-
-      if (gameState.table.length === 0) {
-        // Must initiate attack
-        if (legalAttacks.length > 0) {
-          // Prefer pairs if bot holds two of the same lowest non-trump rank
-          const nonTrumps = legalAttacks.filter(c => c.suit !== trump);
-          const pool = nonTrumps.length > 0 ? nonTrumps : legalAttacks;
-          const pairCard = pool.find(c => pool.filter(x => x.rank === c.rank).length >= 2);
-          performAttack(botIdx, (pairCard || pool[0]).id);
-        }
-        return;
-      }
-
-      // Throwing in additional cards ("juurdeviskamine")
-      if (legalAttacks.length > 0) {
-        const cheapest = legalAttacks[0];
-        // Don't throw trumps in when deck still has plenty of cards
-        if (cheapest.suit === trump && gameState.deck.length > 6) {
-          performFinishBout();
-          return;
-        }
-        // When defender is taking, throw in non-trumps up to rank Q
-        if (gameState.defenderTaking && cheapest.rank > 12 && gameState.deck.length > 4) {
-          performFinishBout();
-          return;
-        }
-        performAttack(botIdx, cheapest.id);
-      } else {
-        // No more cards to throw in -> Bit or collect!
-        performFinishBout();
-      }
-    }
-
-    // =========================================================
-    // 10. UI RENDERING ENGINE
-    // =========================================================
-    function renderCardHTML(card, extraClasses = '', dataAttrs = '') {
-      const isRed = card.suit === '♥' || card.suit === '♦';
-      const colorClass = isRed ? 'red-suit' : 'black-suit';
-      return `
-        <div class="playing-card ${colorClass} ${extraClasses} select-none flex flex-col justify-between p-1.5 sm:p-2" ${dataAttrs}>
-          <div class="flex flex-col items-center leading-none w-5 sm:w-6">
-            <span class="font-extrabold text-sm sm:text-base tracking-tighter">${card.label}</span>
-            <span class="text-xs sm:text-sm mt-0.5">${card.suit}</span>
-          </div>
-          <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
-            <span class="text-2xl sm:text-4xl opacity-90">${card.suit}</span>
-          </div>
-          <div class="flex flex-col items-center leading-none w-5 sm:w-6 self-end rotate-180">
-            <span class="font-extrabold text-sm sm:text-base tracking-tighter">${card.label}</span>
-            <span class="text-xs sm:text-sm mt-0.5">${card.suit}</span>
-          </div>
-        </div>
-      `;
-    }
-
-    function renderGameUI() {
-      if (!gameState) return;
-
-      const localId = getLocalPlayerId();
-      const localIdx = gameState.players.findIndex(p => p.id === localId);
-      const isObserver = localIdx === -1;
-      const myPlayer = isObserver ? gameState.players[0] : gameState.players[localIdx];
-
-      // Play sound if table grew from remote opponent move
-      if (gameState.table.length > lastTableCount) {
-        playSound('card');
-      }
-      lastTableCount = gameState.table.length;
-
-      // 1. Render Deck, Trump & Discard
-      renderDeckAndTrump();
-
-      // 2. Render Opponents (all players except local player, ordered clockwise)
-      renderOpponents(localIdx);
-
-      // 3. Render Center Battle Field
-      renderBattleField(localIdx);
-
-      // 4. Render Status Banner & Action Buttons
-      renderStatusAndActions(localIdx);
-
-      // 5. Render Local Player Hand
-      renderLocalHand(localIdx);
-
-      // 6. Render Game Over Overlay if finished
-      const gameOverOverlay = document.getElementById('game-over-overlay');
-      if (gameState.status === 'finished') {
-        gameOverOverlay.classList.remove('hidden');
-        const iconEl = document.getElementById('game-over-icon');
-        const titleEl = document.getElementById('game-over-title');
-        const subEl = document.getElementById('game-over-subtitle');
-
-        if (gameState.isDraw) {
-          iconEl.textContent = '🤝';
-          titleEl.textContent = 'VIIK!';
-          subEl.textContent = 'Mõlemad mängijad vabanesid kaartidest täpselt samal ajal.';
-        } else if (gameState.durakPlayerId === localId) {
-          iconEl.textContent = '🃏';
-          titleEl.textContent = 'Sina jäid Durakiks!';
-          subEl.textContent = 'Seekord jäid viimased kaardid sinu kätte. Proovi revanši!';
-        } else {
-          const durakPlayer = gameState.players.find(p => p.id === gameState.durakPlayerId);
-          iconEl.textContent = '🏆';
-          titleEl.textContent = 'VÕIT! Sa ei jäänud Durakiks!';
-          subEl.textContent = `Durakiks jäi ${durakPlayer ? durakPlayer.name : 'vastane'}!`;
-        }
-      } else {
-        gameOverOverlay.classList.add('hidden');
-      }
-    }
-
-    function renderDeckAndTrump() {
-      const deckLen = gameState.deck.length;
-      const trumpCard = gameState.trumpCard;
-      const trumpSuit = gameState.trumpSuit;
-      const isRed = trumpSuit === '♥' || trumpSuit === '♦';
-
-      document.getElementById('deck-count-label').textContent = deckLen;
-      const suitBadge = document.getElementById('trump-suit-badge');
-      suitBadge.textContent = `${trumpSuit} ${SUIT_NAMES_ET[trumpSuit]}`;
-      suitBadge.className = `font-bold text-xs sm:text-sm ${isRed ? 'text-rose-400' : 'text-slate-100'}`;
-
-      const trumpSlot = document.getElementById('trump-card-slot');
-      const pileStack = document.getElementById('draw-pile-stack');
-      const emptyMedallion = document.getElementById('empty-deck-trump');
-
-      if (deckLen > 0) {
-        emptyMedallion.classList.add('hidden');
-        emptyMedallion.classList.remove('flex');
-        trumpSlot.innerHTML = renderCardHTML(trumpCard, '!w-14 !h-20 sm:!w-16 sm:!h-24 shadow-md');
-        if (deckLen > 1) {
-          pileStack.innerHTML = `
-            <div class="card-back w-14 h-20 sm:w-16 sm:h-24 rounded-lg flex items-center justify-center">
-              <span class="relative z-10 px-1.5 py-0.5 rounded bg-slate-950/80 text-amber-300 font-mono font-bold text-xs border border-amber-400/40">
-                ${deckLen}
-              </span>
-            </div>
-          `;
-        } else {
-          // Only the face-up trump card remains
-          pileStack.innerHTML = '';
-          trumpSlot.style.transform = 'rotate(0deg)';
-        }
-      } else {
-        trumpSlot.innerHTML = '';
-        pileStack.innerHTML = '';
-        emptyMedallion.classList.remove('hidden');
-        emptyMedallion.classList.add('flex');
-        const symEl = document.getElementById('empty-trump-symbol');
-        symEl.textContent = trumpSuit;
-        symEl.className = `text-3xl leading-none mt-0.5 ${isRed ? 'text-rose-500' : 'text-slate-100'}`;
-      }
-
-      const discardEl = document.getElementById('discard-pile-visual');
-      if (discardEl) {
-        discardEl.textContent = gameState.discardCount > 0 ? `${gameState.discardCount} k.` : '0';
-      }
-    }
-
-    function renderOpponents(localIdx) {
-      const container = document.getElementById('opponents-container');
-      container.innerHTML = '';
-
-      const total = gameState.players.length;
-      const orderedOpponents = [];
-      for (let step = 1; step < total; step++) {
-        const idx = (localIdx + step) % total;
-        orderedOpponents.push({ player: gameState.players[idx], idx });
-      }
-
-      orderedOpponents.forEach(({ player, idx }) => {
-        const isAttacker = idx === gameState.attackerIndex;
-        const isDefender = idx === gameState.defenderIndex;
-
-        let roleBadge = '';
-        if (player.finished) {
-          roleBadge = `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-400/40">Väljas (#${player.finishOrder})</span>`;
-        } else if (isDefender) {
-          roleBadge = gameState.defenderTaking
-            ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/25 text-rose-200 border border-rose-400/50">Võtab üles</span>`
-            : `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-500/25 text-sky-200 border border-sky-400/50">🛡️ Kaitseb</span>`;
-        } else if (isAttacker) {
-          roleBadge = `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/25 text-amber-200 border border-amber-400/50">⚔️ Ründab</span>`;
-        } else {
-          roleBadge = `<span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-800 text-slate-400">Ootab</span>`;
-        }
-
-        // Show recent chat bubble (valid for 5 seconds)
-        const showChat = player.chatMessage && (Date.now() - (player.chatTimestamp || 0) < 5500);
-        const chatBubble = showChat
-          ? `<div class="absolute -bottom-8 left-1/2 -translate-x-1/2 whitespace-nowrap z-30 px-3 py-1 rounded-full bg-amber-300 text-slate-950 font-bold text-xs shadow-lg animate-pop-in">${escapeHTML(player.chatMessage)}</div>`
-          : '';
-
-        // Face-down card backs fan
-        const cardCount = player.hand.length;
-        const visibleBacks = Math.min(cardCount, 10);
-        let backsHTML = '';
-        for (let i = 0; i < visibleBacks; i++) {
-          const offset = (i - (visibleBacks - 1) / 2) * 14;
-          const rot = (i - (visibleBacks - 1) / 2) * 3;
-          backsHTML += `<div class="card-back w-9 h-13 sm:w-11 sm:h-16 rounded-md absolute bottom-0 transition-all" style="transform: translateX(${offset}px) rotate(${rot}deg);"></div>`;
-        }
-
-        const seatDiv = document.createElement('div');
-        seatDiv.className = 'relative flex flex-col items-center bg-slate-950/45 backdrop-blur-sm border border-slate-700/40 rounded-2xl px-4 py-2 min-w-[150px] sm:min-w-[190px]';
-        seatDiv.innerHTML = `
-          <div class="flex items-center gap-2 mb-1">
-            <span class="font-bold text-xs sm:text-sm text-slate-100 truncate max-w-[110px]">${escapeHTML(player.name)}</span>
-            ${roleBadge}
-          </div>
-          <div class="relative h-14 sm:h-16 w-36 flex items-end justify-center mt-0.5">
-            ${cardCount > 0 ? backsHTML : '<span class="text-xs text-slate-500 italic">Kaardid otsas</span>'}
-          </div>
-          <div class="text-[11px] text-slate-400 mt-1 font-medium">
-            Kaarte: <span class="text-amber-300 font-bold">${cardCount}</span>
-          </div>
-          ${chatBubble}
-        `;
-        container.appendChild(seatDiv);
-      });
-    }
-
-    function renderBattleField(localIdx) {
-      const battleField = document.getElementById('battle-field');
-      const emptyHint = document.getElementById('empty-table-hint');
-      battleField.innerHTML = '';
-
-      if (gameState.table.length === 0) {
-        emptyHint.classList.remove('hidden');
-        return;
-      }
-      emptyHint.classList.add('hidden');
-
-      const isLocalDefender = localIdx === gameState.defenderIndex;
-
-      gameState.table.forEach((pair, idx) => {
-        const isUndefended = !pair.defense;
-        const isTargetSelected = isLocalDefender && isUndefended && selectedTargetPairIndex === idx;
-
-        const pairEl = document.createElement('div');
-        pairEl.className = 'battle-pair animate-pop-in';
-
-        let attackHighlight = '';
-        if (isUndefended && !gameState.defenderTaking) {
-          attackHighlight = isTargetSelected ? 'target-slot-glow cursor-pointer' : 'undefended-glow cursor-pointer';
-        }
-
-        const attackHTML = renderCardHTML(
-          pair.attack,
-          `!w-16 !h-24 sm:!w-20 sm:!h-28 md:!w-22 md:!h-32 ${attackHighlight}`
-        );
-
-        let defenseHTML = '';
-        if (pair.defense) {
-          defenseHTML = `
-            <div class="absolute top-3.5 left-3.5 sm:top-4 sm:left-4 z-10 animate-pop-in">
-              ${renderCardHTML(pair.defense, '!w-16 !h-24 sm:!w-20 sm:!h-28 md:!w-22 md:!h-32 shadow-xl')}
-            </div>
-          `;
-        }
-
-        pairEl.innerHTML = `
-          <div class="relative">
-            ${attackHTML}
-            ${defenseHTML}
-          </div>
-        `;
-
-        // Clicking an undefended card selects it as the target for defense
-        if (isLocalDefender && isUndefended && !gameState.defenderTaking) {
-          pairEl.onclick = () => {
-            if (selectedHandCardId) {
-              // If player already selected a card in hand, try defending this specific slot immediately!
-              const ok = performDefend(localIdx, selectedHandCardId, idx);
-              if (!ok) {
-                selectedTargetPairIndex = idx;
-                showToast("Valitud kaart ei löö seda ründekaarti üle!", "error");
-                renderGameUI();
-              }
+          if (canDefend) {
+            let chosenPairIdx = -1;
+            if (
+              typeof action.targetPairIndex === 'number' &&
+              state.table[action.targetPairIndex] &&
+              state.table[action.targetPairIndex].defense === null &&
+              canBeatCard(state.table[action.targetPairIndex].attack, card, state.trumpSuit)
+            ) {
+              chosenPairIdx = action.targetPairIndex;
             } else {
-              selectedTargetPairIndex = selectedTargetPairIndex === idx ? null : idx;
-              renderGameUI();
+              chosenPairIdx = state.table.findIndex(
+                pair => pair.defense === null && canBeatCard(pair.attack, card, state.trumpSuit)
+              );
             }
-          };
+
+            if (chosenPairIdx === -1) return null;
+
+            player.hand.splice(cardIdx, 1);
+            state.table[chosenPairIdx].defense = card;
+            state.passedPlayers = [];
+            state.lastActionText = `${player.name} kattis kaardi ${state.table[chosenPairIdx].attack.label}${state.table[chosenPairIdx].attack.suit}.`;
+            state.updatedAt = Date.now();
+
+            // If defender just defended every card and has 0 cards left, or no attacker can throw in more
+            const undefendedLeft = state.table.filter(p => p.defense === null).length;
+            if (undefendedLeft === 0) {
+              if (player.hand.length === 0) {
+                return resolveBout(state);
+              }
+              const attackersWithMoves = getActiveNonDefendersWithLegalMoves(state);
+              if (attackersWithMoves.length === 0 && state.deck.length === 0) {
+                return resolveBout(state);
+              }
+            }
+            return state;
+          }
+
+          return null;
         }
 
-        battleField.appendChild(pairEl);
-      });
+        // ATTACKER PLAY
+        if (canAttackWithCard(state, player.id, card)) {
+          player.hand.splice(cardIdx, 1);
+          state.table.push({ attack: card, defense: null });
+          state.passedPlayers = [];
+          state.lastActionText = `${player.name} käis kaardi ${card.label}${card.suit}.`;
+          state.updatedAt = Date.now();
+
+          if (state.defenderTaking) {
+            const attackersWithMoves = getActiveNonDefendersWithLegalMoves(state);
+            if (attackersWithMoves.length === 0) {
+              return resolveBout(state);
+            }
+          }
+          return state;
+        }
+
+        return null;
+      }
+
+      if (action.type === 'DEFENDER_TAKE') {
+        if (player.id !== defender.id) return null;
+        if (state.defenderTaking) return null;
+        const undefendedCount = state.table.filter(p => p.defense === null).length;
+        if (undefendedCount === 0) return null;
+
+        state.defenderTaking = true;
+        state.passedPlayers = [];
+        state.lastActionText = `${defender.name} võtab kaardid üles! Ründajad võivad veel kaasa visata.`;
+        state.updatedAt = Date.now();
+
+        const attackersWithMoves = getActiveNonDefendersWithLegalMoves(state);
+        if (attackersWithMoves.length === 0) {
+          return resolveBout(state);
+        }
+        return state;
+      }
+
+      if (action.type === 'PASS_BOUT') {
+        if (player.id === defender.id) return null;
+        if (state.table.length === 0) return null;
+        const undefendedCount = state.table.filter(p => p.defense === null).length;
+        if (undefendedCount > 0 && !state.defenderTaking) return null;
+
+        if (!state.passedPlayers.includes(player.id)) {
+          state.passedPlayers.push(player.id);
+        }
+
+        const activeNonDefenders = state.players.filter(p => p.id !== defender.id && p.hand.length > 0);
+        const allPassed = activeNonDefenders.every(p => state.passedPlayers.includes(p.id));
+        if (allPassed) {
+          return resolveBout(state);
+        }
+
+        state.lastActionText = `${player.name} ei viska rohkem juurde.`;
+        state.updatedAt = Date.now();
+        return state;
+      }
+
+      return null;
     }
 
-    function renderStatusAndActions(localIdx) {
-      const statusTextEl = document.getElementById('turn-status-text');
-      const actionsBar = document.getElementById('action-buttons-bar');
-      actionsBar.innerHTML = '';
+    // =========================================================
+    // 8. SMART AI OPPONENT LOGIC (SINGLE PLAYER)
+    // =========================================================
+    function scheduleAiTurnIfNeeded() {
+      if (aiTimeout) {
+        clearTimeout(aiTimeout);
+        aiTimeout = null;
+      }
+      if (appMode !== 'single' || !gameState || gameState.phase !== 'playing') return;
 
-      const isDefender = localIdx === gameState.defenderIndex;
-      const isAttacker = localIdx === gameState.attackerIndex;
-      const defenderPlayer = gameState.players[gameState.defenderIndex];
-      const attackerPlayer = gameState.players[gameState.attackerIndex];
-      const undefendedCount = gameState.table.filter(p => !p.defense).length;
+      const aiPlayer = gameState.players.find(p => p.id === 'ai-bot');
+      if (!aiPlayer || aiPlayer.hand.length === 0) return;
 
-      // Update local role pill
-      const rolePill = document.getElementById('local-role-pill');
-      const localNameBadge = document.getElementById('local-player-badge');
-      if (localIdx !== -1) {
-        localNameBadge.textContent = gameState.players[localIdx].name;
-        if (isDefender) {
-          rolePill.textContent = '🛡️ Kaitsja';
-          rolePill.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-sky-500/25 text-sky-200 border border-sky-400/40';
-        } else if (isAttacker) {
-          rolePill.textContent = '⚔️ Ründaja';
-          rolePill.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/25 text-amber-200 border border-amber-400/40';
-        } else {
-          rolePill.textContent = 'Kaasründaja';
-          rolePill.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-slate-800 text-slate-300';
+      const defender = gameState.players[gameState.defenderIndex];
+      const isAiDefender = defender && defender.id === 'ai-bot';
+      const undefendedPairs = gameState.table
+        .map((pair, idx) => ({ pair, idx }))
+        .filter(item => item.pair.defense === null);
+
+      let aiShouldAct = false;
+      if (isAiDefender && !gameState.defenderTaking && undefendedPairs.length > 0) {
+        aiShouldAct = true;
+      } else if (!isAiDefender) {
+        if (gameState.table.length === 0 && gameState.players[gameState.attackerIndex].id === 'ai-bot') {
+          aiShouldAct = true;
+        } else if (
+          gameState.table.length > 0 &&
+          (undefendedPairs.length === 0 || gameState.defenderTaking) &&
+          !gameState.passedPlayers.includes('ai-bot')
+        ) {
+          aiShouldAct = true;
         }
       }
 
-      if (gameState.status !== 'playing') return;
+      if (!aiShouldAct) return;
 
-      // 1. DEFENDER STATUS & ACTIONS
-      if (isDefender) {
-        if (gameState.table.length === 0) {
-          statusTextEl.textContent = `${attackerPlayer.name} alustab rünnakut...`;
-        } else if (gameState.defenderTaking) {
-          statusTextEl.textContent = `Võtad kaardid üles — ootame, kas ründajad viskavad veel midagi kaasa...`;
-        } else if (undefendedCount > 0) {
-          const canPassAny = gameState.players[localIdx].hand.some(c => canTransferWithCard(gameState, localIdx, c));
-          statusTextEl.textContent = canPassAny
-            ? `Sinu kord kaitsta! Vali kaart katmiseks või saada edasi (${gameState.table[0].attack.label})!`
-            : `Sinu kord kaitsta! Vali sobiv kaart laual oleva kaardi löömiseks.`;
+      aiTimeout = setTimeout(() => {
+        if (!gameState || gameState.phase !== 'playing') return;
 
-          // Check if a matching rank card is currently selected for Perevodnoy transfer
-          if (selectedHandCardId) {
-            const selCard = gameState.players[localIdx].hand.find(c => c.id === selectedHandCardId);
-            if (selCard && canTransferWithCard(gameState, localIdx, selCard)) {
-              const btnTransfer = document.createElement('button');
-              btnTransfer.className = 'btn-gold px-4 py-2 rounded-xl text-xs sm:text-sm flex items-center gap-1.5 animate-pop-in';
-              btnTransfer.innerHTML = `<span>🔄</span> Saada edasi (${selCard.label}${selCard.suit})`;
-              btnTransfer.onclick = () => performTransfer(localIdx, selCard.id);
-              actionsBar.appendChild(btnTransfer);
-
-              if (canDefendWithCard(gameState, localIdx, selCard, selectedTargetPairIndex)) {
-                const btnDef = document.createElement('button');
-                btnDef.className = 'px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs sm:text-sm shadow-md transition';
-                btnDef.innerHTML = `<span>🛡️</span> Kata kaart`;
-                btnDef.onclick = () => performDefend(localIdx, selCard.id, selectedTargetPairIndex);
-                actionsBar.appendChild(btnDef);
-              }
+        if (isAiDefender) {
+          // 1. Check if AI can transfer strategically
+          const transferCards = aiPlayer.hand.filter(c => canTransferWithCard(gameState, 'ai-bot', c));
+          if (transferCards.length > 0) {
+            const nonTrumpTransfer = transferCards.find(c => c.suit !== gameState.trumpSuit);
+            const chosenTransfer = nonTrumpTransfer || (gameState.table.length >= 2 ? transferCards[0] : null);
+            if (chosenTransfer) {
+              dispatchPlayerAction({
+                type: 'PLAY_CARD',
+                playerId: 'ai-bot',
+                cardId: chosenTransfer.id,
+                targetPairIndex: null,
+                forceTransfer: true
+              });
+              return;
             }
           }
 
-          // "Võtan üles" button
-          const btnTake = document.createElement('button');
-          btnTake.className = 'px-4 py-2 rounded-xl bg-rose-700 hover:bg-rose-600 border border-rose-400/40 text-white font-bold text-xs sm:text-sm shadow-md transition';
-          btnTake.textContent = '📥 Võtan üles';
-          btnTake.onclick = () => performDeclareTake(localIdx);
-          actionsBar.appendChild(btnTake);
+          // 2. Plan full defense across all undefended pairs
+          const available = [...aiPlayer.hand];
+          const plan = [];
+          let canCoverAll = true;
+
+          for (const { pair, idx } of undefendedPairs) {
+            const candidates = available
+              .filter(c => canBeatCard(pair.attack, c, gameState.trumpSuit))
+              .sort((a, b) => {
+                const aT = a.suit === gameState.trumpSuit ? 1 : 0;
+                const bT = b.suit === gameState.trumpSuit ? 1 : 0;
+                if (aT !== bT) return aT - bT;
+                return a.rank - b.rank;
+              });
+
+            if (candidates.length === 0) {
+              canCoverAll = false;
+              break;
+            }
+
+            const chosen = candidates[0];
+            // Avoid wasting high trumps early if deck still has many cards and table has many cards
+            if (
+              chosen.suit === gameState.trumpSuit &&
+              chosen.rank >= 13 &&
+              gameState.deck.length > 10 &&
+              undefendedPairs.length >= 3
+            ) {
+              canCoverAll = false;
+              break;
+            }
+
+            plan.push({ cardId: chosen.id, targetPairIndex: idx });
+            const remIdx = available.findIndex(c => c.id === chosen.id);
+            available.splice(remIdx, 1);
+          }
+
+          if (canCoverAll && plan.length > 0) {
+            dispatchPlayerAction({
+              type: 'PLAY_CARD',
+              playerId: 'ai-bot',
+              cardId: plan[0].cardId,
+              targetPairIndex: plan[0].targetPairIndex
+            });
+          } else {
+            dispatchPlayerAction({
+              type: 'DEFENDER_TAKE',
+              playerId: 'ai-bot'
+            });
+          }
         } else {
-          statusTextEl.textContent = `Kõik kaardid on kaetud! Ootame, kas ${attackerPlayer.name} viskab juurde või ütleb "Bit".`;
+          // AI is Attacker
+          if (gameState.table.length === 0) {
+            const sorted = [...aiPlayer.hand].sort((a, b) => {
+              const aT = a.suit === gameState.trumpSuit ? 1 : 0;
+              const bT = b.suit === gameState.trumpSuit ? 1 : 0;
+              if (aT !== bT) return aT - bT;
+              return a.rank - b.rank;
+            });
+            dispatchPlayerAction({
+              type: 'PLAY_CARD',
+              playerId: 'ai-bot',
+              cardId: sorted[0].id,
+              targetPairIndex: null
+            });
+          } else {
+            const legalThrowIns = aiPlayer.hand
+              .filter(c => canAttackWithCard(gameState, 'ai-bot', c))
+              .filter(c => {
+                if (c.suit !== gameState.trumpSuit) {
+                  return c.rank <= 12 || gameState.deck.length <= 6;
+                }
+                return gameState.deck.length === 0 && aiPlayer.hand.length <= 3 && c.rank <= 10;
+              })
+              .sort((a, b) => a.rank - b.rank);
+
+            if (legalThrowIns.length > 0) {
+              dispatchPlayerAction({
+                type: 'PLAY_CARD',
+                playerId: 'ai-bot',
+                cardId: legalThrowIns[0].id,
+                targetPairIndex: null
+              });
+            } else {
+              dispatchPlayerAction({
+                type: 'PASS_BOUT',
+                playerId: 'ai-bot'
+              });
+            }
+          }
         }
-        return;
-      }
-
-      // 2. ATTACKER / CO-ATTACKER STATUS & ACTIONS
-      if (gameState.table.length === 0) {
-        if (isAttacker) {
-          statusTextEl.textContent = `Sinu kord rünnata! Vali käest kaart, millega alustad.`;
-        } else {
-          statusTextEl.textContent = `${attackerPlayer.name} alustab rünnakut...`;
-        }
-        return;
-      }
-
-      if (gameState.defenderTaking) {
-        statusTextEl.textContent = `${defenderPlayer.name} võtab kaardid üles — viska veel sobivaid kaarte või lõpeta käik.`;
-        const btnDone = document.createElement('button');
-        btnDone.className = 'btn-gold px-5 py-2 rounded-xl text-xs sm:text-sm shadow-lg';
-        btnDone.textContent = '✅ Lõpeta viskamine';
-        btnDone.onclick = () => performFinishBout();
-        actionsBar.appendChild(btnDone);
-        return;
-      }
-
-      if (undefendedCount > 0) {
-        statusTextEl.textContent = `${defenderPlayer.name} kaitseb (${undefendedCount} katmata kaart${undefendedCount > 1 ? 'i' : ''})...`;
-      } else {
-        statusTextEl.textContent = `Kõik kaardid on kaetud! Viska sobiv kaart juurde või saada prügikasti.`;
-        const btnBit = document.createElement('button');
-        btnBit.className = 'btn-gold px-5 py-2 rounded-xl text-xs sm:text-sm shadow-lg';
-        btnBit.textContent = '🗑️ Bit (Saada prügikasti)';
-        btnBit.onclick = () => performFinishBout();
-        actionsBar.appendChild(btnBit);
-      }
-    }
-
-    function renderLocalHand(localIdx) {
-      const container = document.getElementById('player-hand-container');
-      container.innerHTML = '';
-
-      if (localIdx === -1) return;
-      const myHand = gameState.players[localIdx].hand;
-      const total = myHand.length;
-      if (total === 0) {
-        container.innerHTML = `<div class="text-sm text-emerald-300 font-semibold py-6">Sinu käsi on tühi! 🎉</div>`;
-        return;
-      }
-
-      // Dynamic overlap so even 12+ cards fit comfortably on mobile screens
-      const isMobile = window.innerWidth < 640;
-      const maxSpread = isMobile ? window.innerWidth - 90 : Math.min(720, window.innerWidth - 140);
-      const cardWidth = isMobile ? 74 : 92;
-      const step = total > 1 ? Math.min(cardWidth * 0.68, maxSpread / (total - 1)) : 0;
-
-      myHand.forEach((card, idx) => {
-        const playable = gameState.status === 'playing' && isCardPlayableByPlayer(gameState, localIdx, card);
-        const isSelected = selectedHandCardId === card.id;
-
-        const offsetFromCenter = (idx - (total - 1) / 2) * step;
-        const angle = total > 1 ? (idx - (total - 1) / 2) * Math.min(2.6, 24 / total) : 0;
-        const arcLift = Math.abs(idx - (total - 1) / 2) * 1.4;
-
-        const wrapper = document.createElement('div');
-        wrapper.style.position = 'absolute';
-        wrapper.style.transform = `translateX(${offsetFromCenter}px) translateY(${arcLift}px) rotate(${angle}deg)`;
-        wrapper.style.zIndex = isSelected ? 45 : idx + 1;
-        wrapper.style.transition = 'transform 0.2s cubic-bezier(0.22, 1, 0.36, 1)';
-
-        const stateClass = isSelected
-          ? 'hand-card selected-card'
-          : playable
-          ? 'hand-card playable'
-          : 'hand-card dimmed';
-
-        wrapper.innerHTML = renderCardHTML(card, stateClass);
-
-        wrapper.onclick = () => {
-          if (gameState.status !== 'playing') return;
-          handleLocalCardClick(localIdx, card);
-        };
-
-        container.appendChild(wrapper);
-      });
-
-      // Set container relative positioning for fanned absolute cards
-      container.style.position = 'relative';
-    }
-
-    function handleLocalCardClick(localIdx, card) {
-      const isDefender = localIdx === gameState.defenderIndex;
-
-      if (!isDefender) {
-        // Attacker / Co-attacker clicking a card
-        if (!canAttackWithCard(gameState, localIdx, card)) {
-          showToast("Seda kaarti ei saa praegu lauale käia!", "error");
-          return;
-        }
-        performAttack(localIdx, card.id);
-        return;
-      }
-
-      // Defender clicking a card
-      if (gameState.defenderTaking) {
-        showToast("Oled juba valinud kaartide ülesvõtmise.", "info");
-        return;
-      }
-
-      const canPass = canTransferWithCard(gameState, localIdx, card);
-      const canDef = canDefendWithCard(gameState, localIdx, card, selectedTargetPairIndex);
-
-      if (!canPass && !canDef) {
-        showToast("See kaart ei sobi kaitsmiseks ega edasisaatmiseks!", "error");
-        return;
-      }
-
-      // If BOTH passing and defending are possible with this card (e.g. higher card of same rank),
-      // select the card so the user sees the clear gold "Saada edasi" vs "Kata kaart" choice buttons!
-      if (canPass && canDef) {
-        selectedHandCardId = selectedHandCardId === card.id ? null : card.id;
-        renderGameUI();
-        return;
-      }
-
-      // If ONLY passing is possible (e.g. non-trump 7 against 7), transfer immediately!
-      if (canPass && !canDef) {
-        performTransfer(localIdx, card.id);
-        return;
-      }
-
-      // Otherwise defend immediately!
-      performDefend(localIdx, card.id, selectedTargetPairIndex);
+      }, 720);
     }
 
     // =========================================================
-    // 11. SINGLE PLAYER & MULTIPLAYER LOBBY CONTROLLERS
+    // 9. GAME MODE CONTROLLERS (SINGLE PLAYER & MULTIPLAYER)
     // =========================================================
     window.startSinglePlayerGame = function () {
       initAudio();
       const playerName = getPlayerNameInput();
       appMode = 'single';
       currentRoomCode = null;
-      lastTableCount = 0;
+      currentRoomData = null;
+      selectedHandCardId = null;
+      selectedTargetPairIndex = null;
 
-      const players = [
-        { id: 'human-player', name: playerName, isBot: false },
-        { id: 'ai-bot', name: 'Meister-Bot 🤖', isBot: true }
-      ];
+      gameState = createInitialGameState(
+        [
+          { id: 'human-player', name: playerName, isAI: false },
+          { id: 'ai-bot', name: 'Arvuti (Meister)', isAI: true }
+        ],
+        true
+      );
 
-      gameState = initializeNewMatchState(players, true);
+      playSound('card');
       switchScreen('game');
-      renderGameUI();
-      scheduleBotOrAutoActions();
+      renderGame();
+      scheduleAiTurnIfNeeded();
     };
 
     function generateRoomCode() {
       const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
       let code = '';
       for (let i = 0; i < 5; i++) {
-        code += chars[Math.floor(Math.random() * chars.length)];
+        code += chars[getCryptoRandomInt(chars.length)];
       }
       return code;
+    }
+
+    function subscribeToFirestoreRoom(roomCode) {
+      if (unsubscribeRoom) {
+        unsubscribeRoom();
+        unsubscribeRoom = null;
+      }
+      const ref = getRoomDocRef(roomCode);
+      unsubscribeRoom = onSnapshot(ref, (snap) => {
+        if (!snap.exists()) {
+          showToast('Tuba suleti või ei leitud.', 'error');
+          leaveToMenu();
+          return;
+        }
+        currentRoomData = snap.data();
+        onRoomSnapshotReceived(currentRoomData);
+      });
+    }
+
+    function subscribeToMqttRoom(roomCode) {
+      activeMqttTopic = `durak-estonia-club/rooms/${roomCode}`;
+      if (mqttClient && mqttClient.connected) {
+        mqttClient.subscribe(activeMqttTopic, { qos: 1 });
+      }
     }
 
     window.createMultiplayerRoom = async function () {
       initAudio();
       const playerName = getPlayerNameInput();
       const myId = getLocalPlayerId();
-      const btn = document.getElementById('btn-create-room');
-      btn.disabled = true;
+      const code = generateRoomCode();
 
-      try {
-        const roomCode = generateRoomCode();
-        const initialRoomDoc = {
-          roomCode,
-          hostId: myId,
-          allowTransfer: true,
-          status: 'lobby',
-          lobbyPlayers: [
-            { id: myId, name: playerName }
-          ],
-          gameState: null,
-          createdAt: Date.now()
-        };
+      appMode = 'multi';
+      currentRoomCode = code;
+      selectedHandCardId = null;
+      selectedTargetPairIndex = null;
 
-        if (transportMode === 'firebase' && db) {
-          await setDoc(getRoomDocRef(roomCode), initialRoomDoc);
+      const roomPayload = {
+        code,
+        hostId: myId,
+        status: 'lobby',
+        allowTransfer: true,
+        players: [{ id: myId, name: playerName, isAI: false }],
+        gameState: null,
+        updatedAt: Date.now()
+      };
+
+      currentRoomData = roomPayload;
+
+      if (transportMode === 'firebase' && db) {
+        try {
+          await setDoc(getRoomDocRef(code), roomPayload);
+          subscribeToFirestoreRoom(code);
+        } catch (err) {
+          console.error(err);
+          showToast('Toa loomine ebaõnnestus. Proovi uuesti.', 'error');
+          return;
         }
-
-        appMode = 'multi';
-        currentRoomCode = roomCode;
-        currentRoomData = initialRoomDoc;
-        updateUrlRoomParam(roomCode);
-        subscribeToRoom(roomCode);
-
-        if (transportMode === 'mqtt') {
-          switchScreen('lobby');
-          renderLobbyUI(currentRoomData);
-          publishRoomPacket(roomCode, {
-            type: 'ROOM_STATE',
-            senderId: myId,
-            roomData: currentRoomData
-          });
-        }
-      } catch (err) {
-        console.error(err);
-        showToast("Toa loomine ebaõnnestus. Proovi uuesti.", "error");
-      } finally {
-        btn.disabled = false;
+      } else {
+        subscribeToMqttRoom(code);
+        publishRoomPacket(code, { type: 'ROOM_STATE', roomData: roomPayload });
       }
+
+      switchScreen('lobby');
+      renderLobby();
+      showToast(`Tuba ${code} loodud! Jaga koodi sõbraga.`, 'success');
     };
 
-    function updateUrlRoomParam(roomCode) {
-      try {
-        const url = new URL(window.location.href);
-        url.searchParams.set('room', roomCode);
-        url.hash = `room=${roomCode}`;
-        history.replaceState(null, '', url.toString());
-      } catch (e) {
-        window.location.hash = `room=${roomCode}`;
-      }
-    }
-
-    window.joinMultiplayerRoom = async function (codeOverride = null) {
+    window.joinMultiplayerRoom = async function (overrideCode = null) {
       initAudio();
-      const rawCode = (codeOverride || document.getElementById('input-room-code').value).trim().toUpperCase();
+      const rawCode = (overrideCode || document.getElementById('input-room-code').value || '')
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, '');
+
       if (rawCode.length !== 5) {
-        showToast("Sisesta korrektne 5-kohaline toa kood!", "error");
+        showToast('Sisesta 5-kohaline toa kood!', 'error');
         return;
       }
 
       const playerName = getPlayerNameInput();
       const myId = getLocalPlayerId();
-      const btn = document.getElementById('btn-join-room');
-      btn.disabled = true;
 
-      try {
-        if (transportMode === 'firebase' && db) {
-          const roomRef = getRoomDocRef(rawCode);
-          const snap = await getDoc(roomRef);
+      appMode = 'multi';
+      currentRoomCode = rawCode;
+      selectedHandCardId = null;
+      selectedTargetPairIndex = null;
 
+      if (transportMode === 'firebase' && db) {
+        try {
+          const ref = getRoomDocRef(rawCode);
+          const snap = await getDoc(ref);
           if (!snap.exists()) {
-            showToast(`Tuba koodiga ${rawCode} ei leitud!`, "error");
+            showToast(`Tuba koodiga ${rawCode} ei leitud!`, 'error');
+            appMode = 'menu';
+            currentRoomCode = null;
             return;
           }
-
           const data = snap.data();
-          const alreadyIn = (data.lobbyPlayers || []).some(p => p.id === myId);
-
+          const alreadyIn = data.players.some(p => p.id === myId);
           if (!alreadyIn) {
             if (data.status !== 'lobby') {
-              showToast("Selles toas mäng juba käib!", "error");
+              showToast('See mäng on juba alanud!', 'error');
+              appMode = 'menu';
+              currentRoomCode = null;
               return;
             }
-            if ((data.lobbyPlayers || []).length >= 4) {
-              showToast("Tuba on juba täis (max 4 mängijat)!", "error");
+            if (data.players.length >= 4) {
+              showToast('Tuba on täis (maksimaalselt 4 mängijat).', 'error');
+              appMode = 'menu';
+              currentRoomCode = null;
               return;
             }
-
-            const updatedPlayers = [...data.lobbyPlayers, { id: myId, name: playerName }];
-            await updateDoc(roomRef, { lobbyPlayers: updatedPlayers });
+            data.players.push({ id: myId, name: playerName, isAI: false });
+            data.updatedAt = Date.now();
+            await updateDoc(ref, { players: data.players, updatedAt: data.updatedAt });
           }
-
-          appMode = 'multi';
-          currentRoomCode = rawCode;
-          updateUrlRoomParam(rawCode);
-          subscribeToRoom(rawCode);
-        } else {
-          // MQTT + BroadcastChannel join handshake
-          appMode = 'multi';
-          currentRoomCode = rawCode;
-          currentRoomData = null;
-          updateUrlRoomParam(rawCode);
-          subscribeToRoom(rawCode);
-
-          showToast(`Otsin tuba ${rawCode}...`, "info");
-          publishRoomPacket(rawCode, {
-            type: 'JOIN_REQUEST',
-            senderId: myId,
-            player: { id: myId, name: playerName }
-          });
-
-          // Retry join request once after 1.2s in case host just connected
-          setTimeout(() => {
-            if (appMode === 'multi' && currentRoomCode === rawCode && !currentRoomData) {
-              publishRoomPacket(rawCode, {
-                type: 'JOIN_REQUEST',
-                senderId: myId,
-                player: { id: myId, name: playerName }
-              });
-            }
-          }, 1200);
-
-          setTimeout(() => {
-            if (appMode === 'multi' && currentRoomCode === rawCode && !currentRoomData) {
-              showToast(`Tuba koodiga ${rawCode} ei vastanud. Kontrolli koodi või veendu, et sõbra ooteruum on avatud.`, "error");
-              leaveToMenu();
-            }
-          }, 6000);
+          subscribeToFirestoreRoom(rawCode);
+        } catch (err) {
+          console.error(err);
+          showToast('Toaga liitumine ebaõnnestus.', 'error');
         }
-      } catch (err) {
-        console.error(err);
-        showToast("Toaga liitumine ebaõnnestus.", "error");
-      } finally {
-        btn.disabled = false;
+        return;
+      }
+
+      // MQTT / BroadcastChannel Join Handshake
+      currentRoomData = {
+        code: rawCode,
+        hostId: 'pending-host',
+        status: 'lobby',
+        allowTransfer: true,
+        players: [{ id: myId, name: playerName, isAI: false }],
+        gameState: null,
+        updatedAt: 0
+      };
+
+      subscribeToMqttRoom(rawCode);
+      switchScreen('lobby');
+      renderLobby();
+
+      const sendHello = () => {
+        publishRoomPacket(rawCode, {
+          type: 'HELLO_JOIN',
+          player: { id: myId, name: playerName }
+        });
+      };
+
+      sendHello();
+      if (joinHelloInterval) clearInterval(joinHelloInterval);
+      joinHelloInterval = setInterval(sendHello, 1500);
+      showToast(`Ühendun toaga ${rawCode}...`, 'info');
+    };
+
+    window.toggleTransferSetting = async function () {
+      if (!currentRoomData || currentRoomData.hostId !== getLocalPlayerId()) return;
+      currentRoomData.allowTransfer = !currentRoomData.allowTransfer;
+      currentRoomData.updatedAt = Date.now();
+
+      if (transportMode === 'firebase' && db) {
+        await updateDoc(getRoomDocRef(currentRoomCode), {
+          allowTransfer: currentRoomData.allowTransfer,
+          updatedAt: currentRoomData.updatedAt
+        });
+      } else {
+        publishRoomPacket(currentRoomCode, { type: 'ROOM_STATE', roomData: currentRoomData });
+        renderLobby();
       }
     };
 
-    function handleIncomingRelayMessage(msg) {
-      if (!msg || appMode !== 'multi' || !currentRoomCode) return;
-      if (msg.roomCode && msg.roomCode !== currentRoomCode) return;
-      const myId = getLocalPlayerId();
-      if (msg.senderId === myId) return;
+    window.hostStartMultiplayerGame = async function () {
+      if (!currentRoomData || currentRoomData.hostId !== getLocalPlayerId()) return;
+      if (currentRoomData.players.length < 2) {
+        showToast('Mängu alustamiseks on vaja vähemalt 2 mängijat!', 'error');
+        return;
+      }
 
-      if (msg.type === 'JOIN_REQUEST') {
-        // Host handles incoming join request
+      const initialGame = createInitialGameState(currentRoomData.players, currentRoomData.allowTransfer);
+      currentRoomData.status = 'playing';
+      currentRoomData.gameState = initialGame;
+      currentRoomData.updatedAt = Date.now();
+
+      if (transportMode === 'firebase' && db) {
+        await updateDoc(getRoomDocRef(currentRoomCode), {
+          status: 'playing',
+          gameState: initialGame,
+          updatedAt: currentRoomData.updatedAt
+        });
+      } else {
+        publishRoomPacket(currentRoomCode, { type: 'ROOM_STATE', roomData: currentRoomData });
+        onRoomSnapshotReceived(currentRoomData);
+      }
+    };
+
+    function onRoomSnapshotReceived(roomData) {
+      if (!roomData) return;
+      if (roomData.status === 'lobby') {
+        switchScreen('lobby');
+        renderLobby();
+      } else if (roomData.status === 'playing' && roomData.gameState) {
+        const prevTableLen = gameState ? gameState.table.length : 0;
+        gameState = roomData.gameState;
+        if (gameState.table.length > prevTableLen) {
+          playSound('card');
+        }
+        switchScreen('game');
+        renderGame();
+      }
+    }
+
+    async function dispatchPlayerAction(action) {
+      if (!gameState) return;
+
+      if (appMode === 'single') {
+        const nextState = applyGameAction(gameState, action);
+        if (!nextState) return;
+
+        if (action.type === 'PLAY_CARD') {
+          playSound(nextState.lastActionText.includes('edasi') ? 'transfer' : 'card');
+        } else if (action.type === 'PASS_BOUT') {
+          playSound('bit');
+        }
+
+        gameState = nextState;
+        selectedHandCardId = null;
+        selectedTargetPairIndex = null;
+
+        if (gameState.phase === 'finished') {
+          playSound('win');
+        }
+
+        renderGame();
+        scheduleAiTurnIfNeeded();
+        return;
+      }
+
+      // Multiplayer Mode
+      const myId = getLocalPlayerId();
+      if (transportMode === 'firebase' && db) {
+        const nextState = applyGameAction(gameState, action);
+        if (!nextState) return;
+        selectedHandCardId = null;
+        selectedTargetPairIndex = null;
+        await updateDoc(getRoomDocRef(currentRoomCode), {
+          gameState: nextState,
+          updatedAt: Date.now()
+        });
+      } else {
+        selectedHandCardId = null;
+        selectedTargetPairIndex = null;
         if (currentRoomData && currentRoomData.hostId === myId) {
-          const exists = currentRoomData.lobbyPlayers.some(p => p.id === msg.player.id);
-          if (!exists) {
-            if (currentRoomData.status !== 'lobby' || currentRoomData.lobbyPlayers.length >= 4) {
-              publishRoomPacket(currentRoomCode, {
-                type: 'JOIN_REJECTED',
-                senderId: myId,
-                targetId: msg.player.id,
-                reason: currentRoomData.status !== 'lobby' ? 'Selles toas mäng juba käib!' : 'Tuba on juba täis!'
-              });
-              return;
-            }
-            currentRoomData.lobbyPlayers.push(msg.player);
-            showToast(`${msg.player.name} liitus lauaga!`, 'success');
-            renderLobbyUI(currentRoomData);
-          }
-          publishRoomPacket(currentRoomCode, {
-            type: 'ROOM_STATE',
-            senderId: myId,
-            roomData: currentRoomData
-          });
-        }
-      } else if (msg.type === 'JOIN_REJECTED' && msg.targetId === myId) {
-        showToast(msg.reason || 'Toaga liitumine ebaõnnestus.', 'error');
-        leaveToMenu();
-      } else if (msg.type === 'ROOM_STATE' && msg.roomData) {
-        const incoming = msg.roomData;
-        // Ignore stale gameState updates
-        if (
-          currentRoomData &&
-          currentRoomData.gameState &&
-          incoming.gameState &&
-          incoming.gameState.updatedAt < currentRoomData.gameState.updatedAt
-        ) {
-          return;
-        }
-        currentRoomData = incoming;
-        if (incoming.status === 'lobby') {
-          switchScreen('lobby');
-          renderLobbyUI(incoming);
-        } else if (incoming.gameState) {
-          gameState = incoming.gameState;
-          switchScreen('game');
-          renderGameUI();
-          scheduleBotOrAutoActions();
+          const nextState = applyGameAction(gameState, action);
+          if (!nextState) return;
+          currentRoomData.gameState = nextState;
+          currentRoomData.updatedAt = Date.now();
+          publishRoomPacket(currentRoomCode, { type: 'ROOM_STATE', roomData: currentRoomData });
+          onRoomSnapshotReceived(currentRoomData);
+        } else {
+          publishRoomPacket(currentRoomCode, { type: 'ACTION_REQUEST', action });
         }
       }
     }
 
-    function subscribeToRoom(roomCode) {
+    window.requestRematch = async function () {
+      if (appMode === 'single') {
+        startSinglePlayerGame();
+        return;
+      }
+      if (currentRoomData && currentRoomData.hostId === getLocalPlayerId()) {
+        await hostStartMultiplayerGame();
+      } else {
+        showToast('Ootame, kuni toa looja uue mängu käivitab...', 'info');
+      }
+    };
+
+    window.confirmLeaveGame = function () {
+      leaveToMenu();
+    };
+
+    window.leaveToMenu = function () {
+      if (aiTimeout) clearTimeout(aiTimeout);
+      if (autoCollectTimeout) clearTimeout(autoCollectTimeout);
+      if (joinHelloInterval) {
+        clearInterval(joinHelloInterval);
+        joinHelloInterval = null;
+      }
       if (unsubscribeRoom) {
         unsubscribeRoom();
         unsubscribeRoom = null;
       }
-
-      if (transportMode === 'firebase' && db) {
-        unsubscribeRoom = onSnapshot(
-          getRoomDocRef(roomCode),
-          (docSnap) => {
-            if (!docSnap.exists()) {
-              showToast("Tuba suleti.", "info");
-              leaveToMenu();
-              return;
-            }
-
-            const data = docSnap.data();
-            currentRoomData = data;
-            if (data.status === 'lobby') {
-              switchScreen('lobby');
-              renderLobbyUI(data);
-            } else if (data.gameState) {
-              gameState = data.gameState;
-              switchScreen('game');
-              renderGameUI();
-              scheduleBotOrAutoActions();
-            }
-          },
-          (err) => {
-            console.error("Snapshot error:", err);
-            showToast("Reaalajas ühendus katkes.", "error");
-          }
-        );
-      } else {
-        activeMqttTopic = `durak-estonia-club/rooms/${roomCode}`;
-        if (mqttClient && mqttClient.connected) {
-          mqttClient.subscribe(activeMqttTopic, { qos: 1 });
+      if (appMode === 'multi' && currentRoomCode) {
+        publishRoomPacket(currentRoomCode, { type: 'PLAYER_LEFT', playerId: getLocalPlayerId() });
+        if (mqttClient && activeMqttTopic) {
+          mqttClient.unsubscribe(activeMqttTopic);
         }
       }
-    }
+      activeMqttTopic = null;
+      appMode = 'menu';
+      currentRoomCode = null;
+      currentRoomData = null;
+      gameState = null;
+      selectedHandCardId = null;
+      selectedTargetPairIndex = null;
 
-    function renderLobbyUI(roomData) {
-      document.getElementById('lobby-room-code').textContent = roomData.roomCode;
-      const players = roomData.lobbyPlayers || [];
-      document.getElementById('lobby-player-count').textContent = players.length;
+      document.getElementById('game-over-overlay').classList.add('hidden');
+      switchScreen('menu');
+    };
+
+    // =========================================================
+    // 10. INTERACTION HANDLERS (CARDS, BUTTONS, CHAT)
+    // =========================================================
+    window.onHandCardClick = function (cardId) {
+      if (!gameState || gameState.phase !== 'playing') return;
+      initAudio();
 
       const myId = getLocalPlayerId();
-      const isHost = roomData.hostId === myId;
+      const me = gameState.players.find(p => p.id === myId);
+      if (!me) return;
 
-      // Transfer toggle button
-      const toggleBtn = document.getElementById('btn-toggle-transfer');
-      if (roomData.allowTransfer) {
-        toggleBtn.textContent = 'Sees';
-        toggleBtn.className = 'px-3.5 py-2 rounded-xl font-bold text-xs uppercase tracking-wider transition border bg-emerald-600/25 border-emerald-400/50 text-emerald-300';
-      } else {
-        toggleBtn.textContent = 'Väljas';
-        toggleBtn.className = 'px-3.5 py-2 rounded-xl font-bold text-xs uppercase tracking-wider transition border bg-slate-800 border-slate-600 text-slate-400';
+      const card = me.hand.find(c => c.id === cardId);
+      if (!card) return;
+
+      if (!isCardPlayableForPlayer(gameState, myId, card)) {
+        showToast('Seda kaarti ei saa praegu käia.', 'error');
+        return;
       }
-      toggleBtn.disabled = !isHost;
 
-      // Render player rows
+      const defender = gameState.players[gameState.defenderIndex];
+      const isMeDefender = defender && defender.id === myId;
+
+      if (isMeDefender) {
+        const canTransfer = canTransferWithCard(gameState, myId, card);
+        const canDefend = canDefendWithCard(gameState, myId, card);
+        const undefendedPairs = gameState.table
+          .map((p, idx) => ({ p, idx }))
+          .filter(x => x.p.defense === null);
+
+        // If card can BOTH transfer and defend, select it so user can pick slot or click "Saada edasi"
+        if (canTransfer && canDefend) {
+          if (selectedHandCardId === cardId) {
+            selectedHandCardId = null;
+          } else {
+            selectedHandCardId = cardId;
+          }
+          renderGame();
+          return;
+        }
+
+        // If card can only transfer
+        if (canTransfer && !canDefend) {
+          dispatchPlayerAction({
+            type: 'PLAY_CARD',
+            playerId: myId,
+            cardId: card.id,
+            targetPairIndex: null,
+            forceTransfer: true
+          });
+          return;
+        }
+
+        // If card can defend: if multiple undefended pairs can be beaten by this card, let user pick target or second-click to auto-cover first
+        const beatablePairs = undefendedPairs.filter(x => canBeatCard(x.p.attack, card, gameState.trumpSuit));
+        if (beatablePairs.length > 1 && selectedHandCardId !== cardId) {
+          selectedHandCardId = cardId;
+          renderGame();
+          showToast('Vali laualt kaart, mida katta (või vajuta uuesti kaardile).', 'info');
+          return;
+        }
+
+        dispatchPlayerAction({
+          type: 'PLAY_CARD',
+          playerId: myId,
+          cardId: card.id,
+          targetPairIndex: beatablePairs.length > 0 ? beatablePairs[0].idx : null
+        });
+        return;
+      }
+
+      // Attacker plays card directly
+      dispatchPlayerAction({
+        type: 'PLAY_CARD',
+        playerId: myId,
+        cardId: card.id,
+        targetPairIndex: null
+      });
+    };
+
+    window.onBattleSlotClick = function (pairIndex) {
+      if (!gameState || gameState.phase !== 'playing') return;
+      const myId = getLocalPlayerId();
+      const defender = gameState.players[gameState.defenderIndex];
+      if (!defender || defender.id !== myId) return;
+
+      const pair = gameState.table[pairIndex];
+      if (!pair || pair.defense !== null) return;
+
+      if (selectedHandCardId) {
+        const card = defender.hand.find(c => c.id === selectedHandCardId);
+        if (card && canBeatCard(pair.attack, card, gameState.trumpSuit)) {
+          dispatchPlayerAction({
+            type: 'PLAY_CARD',
+            playerId: myId,
+            cardId: card.id,
+            targetPairIndex: pairIndex
+          });
+        } else {
+          showToast('Valitud kaart ei löö seda kaarti!', 'error');
+        }
+      }
+    };
+
+    window.triggerTransferSelectedCard = function () {
+      if (!gameState || !selectedHandCardId) return;
+      dispatchPlayerAction({
+        type: 'PLAY_CARD',
+        playerId: getLocalPlayerId(),
+        cardId: selectedHandCardId,
+        targetPairIndex: null,
+        forceTransfer: true
+      });
+    };
+
+    window.triggerDefenderTake = function () {
+      dispatchPlayerAction({
+        type: 'DEFENDER_TAKE',
+        playerId: getLocalPlayerId()
+      });
+    };
+
+    window.triggerPassBout = function () {
+      dispatchPlayerAction({
+        type: 'PASS_BOUT',
+        playerId: getLocalPlayerId()
+      });
+    };
+
+    window.sendQuickChat = function (text) {
+      if (!gameState) return;
+      dispatchPlayerAction({
+        type: 'QUICK_CHAT',
+        playerId: getLocalPlayerId(),
+        text
+      });
+    };
+
+    // =========================================================
+    // 11. RENDERING ENGINE (LOBBY & GAME TABLE)
+    // =========================================================
+    function renderLobby() {
+      if (!currentRoomData) return;
+      document.getElementById('lobby-room-code').textContent = currentRoomData.code;
+      document.getElementById('lobby-player-count').textContent = currentRoomData.players.length;
+
+      const isHost = currentRoomData.hostId === getLocalPlayerId();
+      const transferBtn = document.getElementById('btn-toggle-transfer');
+      if (currentRoomData.allowTransfer) {
+        transferBtn.textContent = 'Sees';
+        transferBtn.className = 'px-3.5 py-2 rounded-xl font-bold text-xs uppercase tracking-wider transition border bg-emerald-600/25 border-emerald-400/50 text-emerald-300';
+      } else {
+        transferBtn.textContent = 'Väljas';
+        transferBtn.className = 'px-3.5 py-2 rounded-xl font-bold text-xs uppercase tracking-wider transition border bg-slate-800 border-slate-600 text-slate-400';
+      }
+      transferBtn.disabled = !isHost;
+
       const listEl = document.getElementById('lobby-players-list');
-      listEl.innerHTML = players.map((p, idx) => `
-        <div class="flex items-center justify-between bg-slate-900/85 border border-slate-800 rounded-xl px-4 py-2.5">
-          <div class="flex items-center gap-2.5">
-            <span class="w-7 h-7 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-300 font-bold text-xs flex items-center justify-center">
-              ${idx + 1}
-            </span>
-            <span class="font-semibold text-sm text-slate-100">${escapeHTML(p.name)}</span>
+      listEl.innerHTML = currentRoomData.players.map((p, idx) => {
+        const isMe = p.id === getLocalPlayerId();
+        const isRoomHost = p.id === currentRoomData.hostId;
+        return `
+          <div class="flex items-center justify-between px-4 py-3 rounded-2xl bg-slate-900/90 border ${isMe ? 'border-amber-400/45' : 'border-slate-800'}">
+            <div class="flex items-center gap-2.5">
+              <div class="w-8 h-8 rounded-full bg-gradient-to-br from-emerald-500 to-teal-700 flex items-center justify-center font-bold text-xs text-white">
+                ${idx + 1}
+              </div>
+              <span class="font-semibold text-sm text-white">${escapeHtml(p.name)}</span>
+              ${isMe ? '<span class="text-[11px] px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 font-semibold">Sina</span>' : ''}
+            </div>
+            ${isRoomHost ? '<span class="text-xs text-amber-300 font-semibold">👑 Looja</span>' : '<span class="text-xs text-emerald-400">Valmis</span>'}
           </div>
-          <span class="text-xs font-semibold ${p.id === roomData.hostId ? 'text-amber-300' : 'text-emerald-400'}">
-            ${p.id === roomData.hostId ? '👑 Looja' : 'Valmis'}
-          </span>
-        </div>
-      `).join('');
+        `;
+      }).join('');
 
       const hostActions = document.getElementById('lobby-host-actions');
       const guestMsg = document.getElementById('lobby-guest-message');
@@ -2443,9 +2206,9 @@
       if (isHost) {
         hostActions.classList.remove('hidden');
         guestMsg.classList.add('hidden');
-        if (players.length >= 2) {
+        if (currentRoomData.players.length >= 2) {
           startBtn.disabled = false;
-          startBtn.textContent = `🚀 Alusta mängu (${players.length} mängijat)`;
+          startBtn.textContent = `🚀 Alusta mängu (${currentRoomData.players.length} mängijat)`;
         } else {
           startBtn.disabled = true;
           startBtn.textContent = 'Ootan teist mängijat...';
@@ -2456,138 +2219,7 @@
       }
     }
 
-    window.toggleTransferSetting = async function () {
-      if (appMode !== 'multi' || !currentRoomCode) return;
-      const myId = getLocalPlayerId();
-
-      if (transportMode === 'firebase' && db) {
-        const roomRef = getRoomDocRef(currentRoomCode);
-        const snap = await getDoc(roomRef);
-        if (!snap.exists()) return;
-        const data = snap.data();
-        if (data.hostId !== myId) return;
-        await updateDoc(roomRef, { allowTransfer: !data.allowTransfer });
-      } else if (currentRoomData && currentRoomData.hostId === myId) {
-        currentRoomData.allowTransfer = !currentRoomData.allowTransfer;
-        renderLobbyUI(currentRoomData);
-        publishRoomPacket(currentRoomCode, {
-          type: 'ROOM_STATE',
-          senderId: myId,
-          roomData: currentRoomData
-        });
-      }
-    };
-
-    window.hostStartMultiplayerGame = async function () {
-      if (appMode !== 'multi' || !currentRoomCode) return;
-      const myId = getLocalPlayerId();
-
-      if (transportMode === 'firebase' && db) {
-        const roomRef = getRoomDocRef(currentRoomCode);
-        const snap = await getDoc(roomRef);
-        if (!snap.exists()) return;
-        const data = snap.data();
-        if (data.hostId !== myId || (data.lobbyPlayers || []).length < 2) return;
-
-        lastTableCount = 0;
-        const newGameState = initializeNewMatchState(data.lobbyPlayers, data.allowTransfer);
-        await updateDoc(roomRef, {
-          status: 'playing',
-          gameState: newGameState
-        });
-      } else if (currentRoomData && currentRoomData.hostId === myId && currentRoomData.lobbyPlayers.length >= 2) {
-        lastTableCount = 0;
-        const newGameState = initializeNewMatchState(currentRoomData.lobbyPlayers, currentRoomData.allowTransfer);
-        currentRoomData.status = 'playing';
-        currentRoomData.gameState = newGameState;
-        gameState = newGameState;
-        switchScreen('game');
-        renderGameUI();
-        publishRoomPacket(currentRoomCode, {
-          type: 'ROOM_STATE',
-          senderId: myId,
-          roomData: currentRoomData
-        });
-      }
-    };
-
-    window.requestRematch = async function () {
-      if (appMode === 'single') {
-        startSinglePlayerGame();
-        return;
-      }
-      if (appMode === 'multi' && currentRoomCode && gameState) {
-        lastTableCount = 0;
-        const players = gameState.players.map(p => ({ id: p.id, name: p.name }));
-        const newGameState = initializeNewMatchState(players, gameState.allowTransfer);
-
-        if (transportMode === 'firebase' && db) {
-          await updateDoc(getRoomDocRef(currentRoomCode), {
-            status: 'playing',
-            gameState: newGameState
-          });
-        } else if (currentRoomData) {
-          currentRoomData.status = 'playing';
-          currentRoomData.gameState = newGameState;
-          gameState = newGameState;
-          renderGameUI();
-          publishRoomPacket(currentRoomCode, {
-            type: 'ROOM_STATE',
-            senderId: getLocalPlayerId(),
-            roomData: currentRoomData
-          });
-        }
-      }
-    };
-
-    window.sendQuickChat = async function (msg) {
-      if (!gameState) return;
-      const localId = getLocalPlayerId();
-      const localIdx = gameState.players.findIndex(p => p.id === localId);
-      if (localIdx === -1) return;
-
-      if (appMode === 'single') {
-        showToast(`Sina: ${msg}`, 'info');
-        return;
-      }
-
-      const state = structuredClone(gameState);
-      state.players[localIdx].chatMessage = msg;
-      state.players[localIdx].chatTimestamp = Date.now();
-      await commitStateUpdate(state);
-    };
-
-    window.confirmLeaveGame = function () {
-      leaveToMenu();
-    };
-
-    window.leaveToMenu = function () {
-      if (unsubscribeRoom) {
-        unsubscribeRoom();
-        unsubscribeRoom = null;
-      }
-      if (activeMqttTopic && mqttClient && mqttClient.connected) {
-        mqttClient.unsubscribe(activeMqttTopic);
-      }
-      activeMqttTopic = null;
-      currentRoomData = null;
-      if (aiTimeout) clearTimeout(aiTimeout);
-      if (autoCollectTimeout) clearTimeout(autoCollectTimeout);
-      appMode = 'menu';
-      currentRoomCode = null;
-      gameState = null;
-      selectedHandCardId = null;
-      selectedTargetPairIndex = null;
-      try {
-        const url = new URL(window.location.href);
-        url.searchParams.delete('room');
-        url.hash = '';
-        history.replaceState(null, '', url.toString());
-      } catch (e) {}
-      switchScreen('menu');
-    };
-
-    function escapeHTML(str) {
+    function escapeHtml(str) {
       return String(str)
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
@@ -2595,35 +2227,279 @@
         .replace(/"/g, '&quot;');
     }
 
+    function renderCardHTML(card, extraClasses = '', onClickAttr = '') {
+      const isRed = card.suit === '♥' || card.suit === '♦';
+      const colorClass = isRed ? 'red-suit' : 'black-suit';
+      const isTrump = gameState && card.suit === gameState.trumpSuit;
+
+      return `
+        <div ${onClickAttr} class="playing-card ${colorClass} ${extraClasses} flex flex-col justify-between p-1.5 sm:p-2">
+          <div class="flex flex-col items-center leading-none self-start">
+            <span class="font-extrabold text-sm sm:text-base lg:text-lg tracking-tighter">${card.label}</span>
+            <span class="text-xs sm:text-sm">${card.suit}</span>
+          </div>
+          <div class="self-center text-2xl sm:text-3xl lg:text-4xl leading-none select-none">
+            ${card.suit}
+          </div>
+          <div class="flex flex-col items-center leading-none self-end rotate-180">
+            <span class="font-extrabold text-sm sm:text-base lg:text-lg tracking-tighter">${card.label}</span>
+            <span class="text-xs sm:text-sm">${card.suit}</span>
+          </div>
+          ${isTrump ? '<span class="absolute top-1 right-1 text-[9px] text-amber-500" title="Trump">★</span>' : ''}
+        </div>
+      `;
+    }
+
+    function renderGame() {
+      if (!gameState) return;
+
+      const myId = getLocalPlayerId();
+      const me = gameState.players.find(p => p.id === myId) || gameState.players[0];
+      const myIdx = gameState.players.findIndex(p => p.id === me.id);
+      const defender = gameState.players[gameState.defenderIndex];
+      const attacker = gameState.players[gameState.attackerIndex];
+      const isMeDefender = defender && defender.id === me.id;
+
+      // 1. Render Opponents (clockwise order relative to local player)
+      const opponentsContainer = document.getElementById('opponents-container');
+      const orderedOpponents = [];
+      for (let step = 1; step < gameState.players.length; step++) {
+        orderedOpponents.push(gameState.players[(myIdx + step) % gameState.players.length]);
+      }
+
+      opponentsContainer.innerHTML = orderedOpponents.map(opp => {
+        const isOppDef = defender && defender.id === opp.id;
+        const isOppAtt = attacker && attacker.id === opp.id;
+        let roleBadge = '';
+        if (opp.hand.length === 0 && gameState.deck.length === 0) {
+          roleBadge = '<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300">Väljas ✓</span>';
+        } else if (isOppDef) {
+          roleBadge = '<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-500/25 text-sky-300 border border-sky-400/30">🛡️ Kaitsja</span>';
+        } else if (isOppAtt) {
+          roleBadge = '<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/25 text-amber-300 border border-amber-400/30">⚔️ Ründaja</span>';
+        }
+
+        const shownBacks = Math.min(opp.hand.length, 8);
+        let backsHtml = '';
+        for (let i = 0; i < shownBacks; i++) {
+          backsHtml += `<div class="w-6 h-9 sm:w-8 sm:h-11 rounded card-back -ml-3 first:ml-0"></div>`;
+        }
+
+        const showChat =
+          gameState.lastChat &&
+          gameState.lastChat.senderId === opp.id &&
+          Date.now() - gameState.lastChat.ts < 4500;
+
+        return `
+          <div class="relative bg-slate-950/75 border ${isOppDef || isOppAtt ? 'border-amber-400/45' : 'border-slate-800'} rounded-2xl px-3.5 py-2 flex flex-col items-center min-w-[135px] shadow-lg backdrop-blur-sm">
+            ${showChat ? `<div class="absolute -bottom-7 z-30 px-2.5 py-1 rounded-xl bg-amber-300 text-slate-950 font-bold text-xs shadow-lg whitespace-nowrap animate-pop-in">${escapeHtml(gameState.lastChat.text)}</div>` : ''}
+            <div class="flex items-center gap-1.5 mb-1.5">
+              <span class="font-bold text-xs sm:text-sm text-white">${escapeHtml(opp.name)}</span>
+              ${roleBadge}
+            </div>
+            <div class="flex items-center justify-center h-9 sm:h-11">
+              ${opp.hand.length > 0 ? backsHtml : '<span class="text-xs text-slate-500 italic">0 kaarti</span>'}
+            </div>
+            <div class="text-[11px] text-slate-400 mt-1 font-mono">${opp.hand.length} kaarti</div>
+          </div>
+        `;
+      }).join('');
+
+      // 2. Render Deck, Trump & Discard
+      document.getElementById('deck-count-label').textContent = gameState.deck.length;
+      const isRedTrump = gameState.trumpSuit === '♥' || gameState.trumpSuit === '♦';
+      const trumpBadge = document.getElementById('trump-suit-badge');
+      trumpBadge.textContent = `${gameState.trumpSuit} ${SUIT_NAMES_ET[gameState.trumpSuit]}`;
+      trumpBadge.className = `font-bold text-sm sm:text-base ${isRedTrump ? 'text-rose-400' : 'text-slate-100'}`;
+
+      const trumpCardSlot = document.getElementById('trump-card-slot');
+      const drawPileStack = document.getElementById('draw-pile-stack');
+      const emptyDeckTrump = document.getElementById('empty-deck-trump');
+
+      if (gameState.deck.length > 0) {
+        emptyDeckTrump.classList.add('hidden');
+        emptyDeckTrump.classList.remove('flex');
+        trumpCardSlot.innerHTML = renderCardHTML(gameState.trumpCard, 'scale-75 origin-center');
+        drawPileStack.innerHTML = gameState.deck.length > 1
+          ? `<div class="playing-card card-back scale-75"></div>`
+          : '';
+      } else {
+        trumpCardSlot.innerHTML = '';
+        drawPileStack.innerHTML = '';
+        emptyDeckTrump.classList.remove('hidden');
+        emptyDeckTrump.classList.add('flex');
+        const sym = document.getElementById('empty-trump-symbol');
+        sym.textContent = gameState.trumpSuit;
+        sym.className = `text-3xl leading-none mt-0.5 ${isRedTrump ? 'text-rose-500' : 'text-white'}`;
+      }
+
+      document.getElementById('discard-pile-visual').textContent = gameState.discardCount;
+
+      // 3. Render Center Battle Field
+      const battleField = document.getElementById('battle-field');
+      const emptyHint = document.getElementById('empty-table-hint');
+
+      if (gameState.table.length === 0) {
+        battleField.innerHTML = '';
+        emptyHint.classList.remove('hidden');
+      } else {
+        emptyHint.classList.add('hidden');
+        const selectedCardObj = selectedHandCardId
+          ? me.hand.find(c => c.id === selectedHandCardId)
+          : null;
+
+        battleField.innerHTML = gameState.table.map((pair, idx) => {
+          const isUndefended = pair.defense === null;
+          const canBeTargeted =
+            isMeDefender &&
+            isUndefended &&
+            selectedCardObj &&
+            canBeatCard(pair.attack, selectedCardObj, gameState.trumpSuit);
+
+          const glowClass = canBeTargeted
+            ? 'target-slot-glow'
+            : (isUndefended ? 'undefended-glow' : '');
+
+          return `
+            <div onclick="onBattleSlotClick(${idx})" class="battle-pair animate-pop-in">
+              <div class="absolute top-0 left-0">
+                ${renderCardHTML(pair.attack, glowClass)}
+              </div>
+              ${pair.defense ? `
+                <div class="absolute top-4 left-3 sm:top-5 sm:left-4 rotate-6 z-10">
+                  ${renderCardHTML(pair.defense)}
+                </div>
+              ` : ''}
+            </div>
+          `;
+        }).join('');
+      }
+
+      // 4. Status Banner & Action Buttons
+      document.getElementById('turn-status-text').textContent = gameState.lastActionText;
+
+      const actionBar = document.getElementById('action-buttons-bar');
+      const buttons = [];
+      const undefendedCount = gameState.table.filter(p => p.defense === null).length;
+
+      if (gameState.phase === 'playing') {
+        if (isMeDefender && !gameState.defenderTaking && undefendedCount > 0) {
+          buttons.push(`
+            <button onclick="triggerDefenderTake()" class="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs sm:text-sm shadow-lg transition">
+              📥 Võtan üles
+            </button>
+          `);
+
+          if (selectedHandCardId) {
+            const selCard = me.hand.find(c => c.id === selectedHandCardId);
+            if (selCard && canTransferWithCard(gameState, myId, selCard)) {
+              buttons.push(`
+                <button onclick="triggerTransferSelectedCard()" class="btn-gold px-4 py-2 rounded-xl text-xs sm:text-sm">
+                  🔄 Saada edasi (${selCard.label}${selCard.suit})
+                </button>
+              `);
+            }
+          }
+        } else if (!isMeDefender && gameState.table.length > 0 && (undefendedCount === 0 || gameState.defenderTaking)) {
+          if (!gameState.passedPlayers.includes(myId)) {
+            const label = gameState.defenderTaking
+              ? '✅ Valmis (Ei viska juurde)'
+              : '✅ Bit (Saada prügikasti)';
+            buttons.push(`
+              <button onclick="triggerPassBout()" class="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs sm:text-sm shadow-lg transition">
+                ${label}
+              </button>
+            `);
+          }
+        }
+      }
+
+      actionBar.innerHTML = buttons.join('');
+
+      // 5. Render Local Player Hand
+      const handContainer = document.getElementById('player-hand-container');
+      const count = me.hand.length;
+      const overlap = count > 10 ? '-ml-9 sm:-ml-10' : (count > 6 ? '-ml-6 sm:-ml-7' : '-ml-3 sm:-ml-4');
+
+      handContainer.innerHTML = me.hand.map((card, i) => {
+        const playable = isCardPlayableForPlayer(gameState, myId, card);
+        const isSelected = selectedHandCardId === card.id;
+        const spreadAngle = count > 1 ? (i - (count - 1) / 2) * Math.min(2.5, 24 / count) : 0;
+        const stateClasses = [
+          'hand-card',
+          i > 0 ? overlap : '',
+          playable ? 'playable' : 'dimmed',
+          isSelected ? 'selected-card' : ''
+        ].join(' ');
+
+        return `
+          <div style="transform: rotate(${spreadAngle}deg); z-index: ${i + 1};" class="transition-transform duration-150">
+            ${renderCardHTML(card, stateClasses, `onclick="onHandCardClick('${card.id}')"`)}
+          </div>
+        `;
+      }).join('');
+
+      document.getElementById('local-player-badge').textContent = `${me.name} (${me.hand.length})`;
+      const rolePill = document.getElementById('local-role-pill');
+      if (isMeDefender) {
+        rolePill.textContent = '🛡️ Kaitsja';
+        rolePill.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-sky-500/25 text-sky-300 border border-sky-400/30';
+      } else if (attacker && attacker.id === me.id) {
+        rolePill.textContent = '⚔️ Ründaja';
+        rolePill.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/25 text-amber-300 border border-amber-400/30';
+      } else {
+        rolePill.textContent = 'Kaasründaja';
+        rolePill.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-slate-800 text-slate-300';
+      }
+
+      // 6. Game Over Overlay
+      const overOverlay = document.getElementById('game-over-overlay');
+      if (gameState.phase === 'finished') {
+        overOverlay.classList.remove('hidden');
+        const iconEl = document.getElementById('game-over-icon');
+        const titleEl = document.getElementById('game-over-title');
+        const subEl = document.getElementById('game-over-subtitle');
+
+        if (gameState.loserId === null) {
+          iconEl.textContent = '🤝';
+          titleEl.textContent = 'Viik!';
+          subEl.textContent = 'Kõik mängijad said kaartidest korraga lahti.';
+        } else if (gameState.loserId === myId) {
+          iconEl.textContent = '🃏';
+          titleEl.textContent = 'Sina oled Durak!';
+          subEl.textContent = 'Seekord jäid viimased kaardid sulle kätte. Proovi uuesti!';
+        } else {
+          const loserObj = gameState.players.find(p => p.id === gameState.loserId);
+          iconEl.textContent = '🏆';
+          titleEl.textContent = 'Võit!';
+          subEl.textContent = `Durak on ${loserObj ? loserObj.name : 'vastane'}!`;
+        }
+      } else {
+        overOverlay.classList.add('hidden');
+      }
+    }
+
     // =========================================================
     // 12. BOOTSTRAP ON PAGE LOAD
     // =========================================================
-    window.addEventListener('resize', () => {
-      if (gameState) renderLocalHand(gameState.players.findIndex(p => p.id === getLocalPlayerId()));
-    });
-
-    (async function boot() {
+    window.addEventListener('DOMContentLoaded', async () => {
       const savedName = getSavedPlayerName();
       if (savedName) {
         document.getElementById('input-player-name').value = savedName;
       }
 
-      // Check URL query (?room=XXXXX) or hash (#room=XXXXX) for direct invite link
-      const urlParams = new URLSearchParams(window.location.search);
-      const queryRoom = urlParams.get('room');
-      const hashMatch = window.location.hash.match(/room=([A-Za-z0-9]{5})/);
-      const autoJoinCode = (queryRoom && queryRoom.length === 5 ? queryRoom : hashMatch ? hashMatch[1] : '').toUpperCase();
-
-      if (autoJoinCode) {
-        document.getElementById('input-room-code').value = autoJoinCode;
-      }
-
       await initMultiplayerTransport();
 
-      if (autoJoinCode) {
-        joinMultiplayerRoom(autoJoinCode);
+      // Auto-detect ?room=XXXXX or #room=XXXXX invite link
+      const urlParams = new URLSearchParams(window.location.search);
+      const hashMatch = window.location.hash.match(/room=([A-Za-z0-9]{5})/);
+      const inviteCode = urlParams.get('room') || (hashMatch ? hashMatch[1] : null);
+      if (inviteCode && inviteCode.length === 5) {
+        const cleanCode = inviteCode.toUpperCase();
+        document.getElementById('input-room-code').value = cleanCode;
+        joinMultiplayerRoom(cleanCode);
       }
-    })();
+    });
   </script>
 </body>
 </html>
