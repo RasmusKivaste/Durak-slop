@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Durak — Klassikaline & Edasisaatmisega</title>
   <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -416,7 +417,10 @@
         <div class="mb-6">
           <div class="flex items-center justify-between text-xs uppercase tracking-wider text-slate-400 mb-2">
             <span>Mängijad lauas (<span id="lobby-player-count">1</span>/4)</span>
-            <span>Min 2 mängijat</span>
+            <span id="lobby-conn-badge" class="flex items-center gap-1.5 text-emerald-300 font-semibold normal-case">
+              <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+              <span id="lobby-conn-text">Serveriga ühendatud</span>
+            </span>
           </div>
           <div id="lobby-players-list" class="space-y-2">
             <!-- Populated dynamically -->
@@ -632,143 +636,147 @@
     import { getFirestore, doc, getDoc, setDoc, updateDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
     // =========================================================
-    // 1. CONSTANTS & CARD DEFINITIONS
-    // =========================================================
-    const SUITS = ['♠', '♥', '♦', '♣'];
-    const SUIT_NAMES_ET = { '♠': 'Poti', '♥': 'Ärtu', '♦': 'Ruutu', '♣': 'Risti' };
-    const RANKS = [
-      { value: 6, label: '6' },
-      { value: 7, label: '7' },
-      { value: 8, label: '8' },
-      { value: 9, label: '9' },
-      { value: 10, label: '10' },
-      { value: 11, label: 'J' },
-      { value: 12, label: 'Q' },
-      { value: 13, label: 'K' },
-      { value: 14, label: 'A' }
-    ];
-
-    // =========================================================
-    // 2. SOUND EFFECTS ENGINE (WEB AUDIO API)
-    // =========================================================
-    let soundEnabled = true;
-    let audioCtx = null;
-
-    function initAudio() {
-      if (!audioCtx) {
-        const AudioContext = window.AudioContext || window.webkitAudioContext;
-        if (AudioContext) audioCtx = new AudioContext();
-      }
-      if (audioCtx && audioCtx.state === 'suspended') {
-        audioCtx.resume().catch(() => {});
-      }
-    }
-
-    function playSound(type) {
-      if (!soundEnabled) return;
-      try {
-        initAudio();
-        if (!audioCtx) return;
-        const now = audioCtx.currentTime;
-
-        if (type === 'card') {
-          // Crisp paper snap
-          const osc = audioCtx.createOscillator();
-          const gain = audioCtx.createGain();
-          osc.type = 'triangle';
-          osc.frequency.setValueAtTime(320, now);
-          osc.frequency.exponentialRampToValueAtTime(95, now + 0.065);
-          gain.gain.setValueAtTime(0.18, now);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
-          osc.connect(gain);
-          gain.connect(audioCtx.destination);
-          osc.start(now);
-          osc.stop(now + 0.075);
-        } else if (type === 'transfer') {
-          // Swoosh double-tone for Perevodnoy
-          const osc = audioCtx.createOscillator();
-          const gain = audioCtx.createGain();
-          osc.type = 'sine';
-          osc.frequency.setValueAtTime(440, now);
-          osc.frequency.exponentialRampToValueAtTime(660, now + 0.14);
-          gain.gain.setValueAtTime(0.15, now);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
-          osc.connect(gain);
-          gain.connect(audioCtx.destination);
-          osc.start(now);
-          osc.stop(now + 0.16);
-        } else if (type === 'bit') {
-          // Soft sweep
-          const osc = audioCtx.createOscillator();
-          const gain = audioCtx.createGain();
-          osc.type = 'sine';
-          osc.frequency.setValueAtTime(240, now);
-          osc.frequency.exponentialRampToValueAtTime(140, now + 0.12);
-          gain.gain.setValueAtTime(0.12, now);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
-          osc.connect(gain);
-          gain.connect(audioCtx.destination);
-          osc.start(now);
-          osc.stop(now + 0.14);
-        } else if (type === 'win') {
-          // Celebratory chord
-          [523.25, 659.25, 783.99, 1046.5].forEach((freq, idx) => {
-            const osc = audioCtx.createOscillator();
-            const gain = audioCtx.createGain();
-            osc.type = 'triangle';
-            osc.frequency.setValueAtTime(freq, now + idx * 0.07);
-            gain.gain.setValueAtTime(0.14, now + idx * 0.07);
-            gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.07 + 0.45);
-            osc.connect(gain);
-            gain.connect(audioCtx.destination);
-            osc.start(now + idx * 0.07);
-            osc.stop(now + idx * 0.07 + 0.48);
-          });
-        }
-      } catch (e) {
-        // Ignore audio errors
-      }
-    }
-
-    window.toggleSound = function () {
-      soundEnabled = !soundEnabled;
-      document.getElementById('btn-sound-toggle').textContent = soundEnabled ? '🔊' : '🔇';
-      if (soundEnabled) playSound('card');
-    };
-
-    // =========================================================
-    // 3. FIREBASE INITIALIZATION & AUTHENTICATION
+    // 3. HYBRID MULTIPLAYER TRANSPORT (FIREBASE + WSS MQTT + LOCAL TAB)
     // =========================================================
     let db = null;
     let auth = null;
     let currentUser = null;
     let appId = typeof __app_id !== 'undefined' ? __app_id : 'durak-estonia-club';
 
-    async function initFirebase() {
+    let transportMode = 'none'; // 'firebase' | 'mqtt'
+    let mqttClient = null;
+    let broadcastChannel = null;
+    let currentRoomData = null;
+    let activeMqttTopic = null;
+
+    function getOrCreatePersistentClientId() {
+      try {
+        let id = sessionStorage.getItem('durak_session_uid');
+        if (!id) {
+          id = 'plr-' + Math.random().toString(36).slice(2, 10) + '-' + Date.now().toString(36);
+          sessionStorage.setItem('durak_session_uid', id);
+        }
+        return id;
+      } catch (e) {
+        return 'plr-' + Math.random().toString(36).slice(2, 10);
+      }
+    }
+
+    const fallbackClientId = getOrCreatePersistentClientId();
+
+    function updateConnectionIndicators(isReady, labelText) {
       const connDot = document.getElementById('conn-dot');
       const connText = document.getElementById('conn-text');
+      const lobbyText = document.getElementById('lobby-conn-text');
+      if (connDot) {
+        connDot.className = isReady
+          ? 'w-2 h-2 rounded-full bg-emerald-400'
+          : 'w-2 h-2 rounded-full bg-amber-400 animate-pulse';
+      }
+      if (connText) connText.textContent = labelText;
+      if (lobbyText) lobbyText.textContent = labelText;
+    }
+
+    async function initMultiplayerTransport() {
+      // 1. Setup BroadcastChannel for instant same-browser multi-tab support
+      if (typeof BroadcastChannel !== 'undefined') {
+        broadcastChannel = new BroadcastChannel('durak_estonia_sync_v1');
+        broadcastChannel.onmessage = (event) => {
+          handleIncomingRelayMessage(event.data);
+        };
+      }
+
+      // 2. Try built-in Firebase first if environment config is present
       try {
-        if (typeof __firebase_config === 'undefined') {
-          throw new Error("Firebase config puudub");
-        }
-        const firebaseConfig = JSON.parse(__firebase_config);
-        const app = initializeApp(firebaseConfig);
-        auth = getAuth(app);
-        db = getFirestore(app);
+        if (typeof __firebase_config !== 'undefined' && __firebase_config) {
+          const firebaseConfig = JSON.parse(__firebase_config);
+          const app = initializeApp(firebaseConfig);
+          auth = getAuth(app);
+          db = getFirestore(app);
 
-        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-          await signInWithCustomToken(auth, __initial_auth_token);
-        } else {
-          await signInAnonymously(auth);
+          if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+            await signInWithCustomToken(auth, __initial_auth_token);
+          } else {
+            await signInAnonymously(auth);
+          }
+          currentUser = auth.currentUser;
+          transportMode = 'firebase';
+          updateConnectionIndicators(true, 'Serveriga ühendatud – valmis sõpra kutsuma');
+          return;
         }
-        currentUser = auth.currentUser;
-
-        connDot.className = 'w-2 h-2 rounded-full bg-emerald-400';
-        connText.textContent = 'Võrgumäng valmis';
       } catch (err) {
-        console.warn("Firebase init fallback:", err);
-        connDot.className = 'w-2 h-2 rounded-full bg-amber-400';
-        connText.textContent = 'Üksikmängu režiim valmis';
+        console.warn("Firebase polnud saadaval, lülitan ümber pilve-releele:", err);
+      }
+
+      // 3. Universal WSS MQTT Relay (works 100% locally on file://, Netlify, VS Code Live Server, etc.)
+      transportMode = 'mqtt';
+      await connectMqttRelay();
+    }
+
+    function connectMqttRelay() {
+      return new Promise((resolve) => {
+        if (typeof window.mqtt === 'undefined') {
+          updateConnectionIndicators(true, 'Kohalik võrk valmis (ava teine vaheleht)');
+          resolve(false);
+          return;
+        }
+
+        const brokers = [
+          'wss://broker.emqx.io:8084/mqtt',
+          'wss://broker.hivemq.com:8884/mqtt'
+        ];
+        let settled = false;
+
+        const client = window.mqtt.connect(brokers[0], {
+          clientId: 'durak_et_' + Math.random().toString(16).slice(2, 10),
+          clean: true,
+          connectTimeout: 5000,
+          reconnectPeriod: 2500
+        });
+
+        mqttClient = client;
+
+        client.on('connect', () => {
+          updateConnectionIndicators(true, 'Serveriga ühendatud – valmis sõpra kutsuma');
+          if (activeMqttTopic) {
+            client.subscribe(activeMqttTopic, { qos: 1 });
+          }
+          if (!settled) {
+            settled = true;
+            resolve(true);
+          }
+        });
+
+        client.on('reconnect', () => {
+          updateConnectionIndicators(false, 'Taasühendan mänguserveriga...');
+        });
+
+        client.on('message', (topic, payload) => {
+          if (topic !== activeMqttTopic) return;
+          try {
+            const msg = JSON.parse(payload.toString());
+            handleIncomingRelayMessage(msg);
+          } catch (e) {}
+        });
+
+        // Never block UI if network is slow
+        setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            updateConnectionIndicators(true, 'Võrgumäng valmis');
+            resolve(true);
+          }
+        }, 2500);
+      });
+    }
+
+    function publishRoomPacket(roomCode, packet) {
+      const topic = `durak-estonia-club/rooms/${roomCode}`;
+      if (mqttClient && mqttClient.connected) {
+        mqttClient.publish(topic, JSON.stringify(packet), { qos: 1 });
+      }
+      if (broadcastChannel) {
+        broadcastChannel.postMessage({ ...packet, roomCode });
       }
     }
 
@@ -808,7 +816,8 @@
 
     function getLocalPlayerId() {
       if (appMode === 'single') return 'human-player';
-      return currentUser ? currentUser.uid : 'guest-' + Math.random().toString(36).slice(2, 8);
+      if (transportMode === 'firebase' && currentUser) return currentUser.uid;
+      return fallbackClientId;
     }
 
     function getPlayerNameInput() {
@@ -887,8 +896,8 @@
 
     window.copyInviteLink = function () {
       if (!currentRoomCode) return;
-      const baseUrl = window.location.href.split('#')[0];
-      const inviteUrl = `${baseUrl}#room=${currentRoomCode}`;
+      const baseUrl = window.location.href.split('#')[0].split('?')[0];
+      const inviteUrl = `${baseUrl}?room=${currentRoomCode}#room=${currentRoomCode}`;
       copyTextFallback(inviteUrl);
       showToast('Kutse link kopeeritud! Saada see sõbrale.', 'success');
     };
@@ -1127,14 +1136,28 @@
       if (appMode === 'single') {
         renderGameUI();
         scheduleBotOrAutoActions();
-      } else if (appMode === 'multi' && db && currentRoomCode) {
-        try {
-          await updateDoc(getRoomDocRef(currentRoomCode), {
-            gameState: newState
+      } else if (appMode === 'multi' && currentRoomCode) {
+        if (transportMode === 'firebase' && db) {
+          try {
+            await updateDoc(getRoomDocRef(currentRoomCode), {
+              gameState: newState
+            });
+          } catch (err) {
+            console.error("Failed to sync state:", err);
+            showToast("Ühenduse viga käigu salvestamisel", "error");
+          }
+        } else if (transportMode === 'mqtt') {
+          if (currentRoomData) {
+            currentRoomData.gameState = newState;
+            currentRoomData.status = newState.status === 'finished' ? 'playing' : newState.status;
+          }
+          renderGameUI();
+          scheduleBotOrAutoActions();
+          publishRoomPacket(currentRoomCode, {
+            type: 'ROOM_STATE',
+            senderId: getLocalPlayerId(),
+            roomData: currentRoomData
           });
-        } catch (err) {
-          console.error("Failed to sync state:", err);
-          showToast("Ühenduse viga käigu salvestamisel", "error");
         }
       }
     }
@@ -2029,12 +2052,8 @@
 
     window.createMultiplayerRoom = async function () {
       initAudio();
-      if (!db || !currentUser) {
-        showToast("Võrgumäng pole hetkel saadaval, proovi üksikmängu!", "error");
-        return;
-      }
-
       const playerName = getPlayerNameInput();
+      const myId = getLocalPlayerId();
       const btn = document.getElementById('btn-create-room');
       btn.disabled = true;
 
@@ -2042,22 +2061,35 @@
         const roomCode = generateRoomCode();
         const initialRoomDoc = {
           roomCode,
-          hostId: currentUser.uid,
+          hostId: myId,
           allowTransfer: true,
           status: 'lobby',
           lobbyPlayers: [
-            { id: currentUser.uid, name: playerName }
+            { id: myId, name: playerName }
           ],
           gameState: null,
           createdAt: Date.now()
         };
 
-        await setDoc(getRoomDocRef(roomCode), initialRoomDoc);
+        if (transportMode === 'firebase' && db) {
+          await setDoc(getRoomDocRef(roomCode), initialRoomDoc);
+        }
 
         appMode = 'multi';
         currentRoomCode = roomCode;
-        window.location.hash = `room=${roomCode}`;
+        currentRoomData = initialRoomDoc;
+        updateUrlRoomParam(roomCode);
         subscribeToRoom(roomCode);
+
+        if (transportMode === 'mqtt') {
+          switchScreen('lobby');
+          renderLobbyUI(currentRoomData);
+          publishRoomPacket(roomCode, {
+            type: 'ROOM_STATE',
+            senderId: myId,
+            roomData: currentRoomData
+          });
+        }
       } catch (err) {
         console.error(err);
         showToast("Toa loomine ebaõnnestus. Proovi uuesti.", "error");
@@ -2066,13 +2098,19 @@
       }
     };
 
+    function updateUrlRoomParam(roomCode) {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.set('room', roomCode);
+        url.hash = `room=${roomCode}`;
+        history.replaceState(null, '', url.toString());
+      } catch (e) {
+        window.location.hash = `room=${roomCode}`;
+      }
+    }
+
     window.joinMultiplayerRoom = async function (codeOverride = null) {
       initAudio();
-      if (!db || !currentUser) {
-        showToast("Ühendan serveriga, oota hetk...", "info");
-        return;
-      }
-
       const rawCode = (codeOverride || document.getElementById('input-room-code').value).trim().toUpperCase();
       if (rawCode.length !== 5) {
         showToast("Sisesta korrektne 5-kohaline toa kood!", "error");
@@ -2080,39 +2118,74 @@
       }
 
       const playerName = getPlayerNameInput();
+      const myId = getLocalPlayerId();
       const btn = document.getElementById('btn-join-room');
       btn.disabled = true;
 
       try {
-        const roomRef = getRoomDocRef(rawCode);
-        const snap = await getDoc(roomRef);
+        if (transportMode === 'firebase' && db) {
+          const roomRef = getRoomDocRef(rawCode);
+          const snap = await getDoc(roomRef);
 
-        if (!snap.exists()) {
-          showToast(`Tuba koodiga ${rawCode} ei leitud!`, "error");
-          return;
-        }
-
-        const data = snap.data();
-        const alreadyIn = (data.lobbyPlayers || []).some(p => p.id === currentUser.uid);
-
-        if (!alreadyIn) {
-          if (data.status !== 'lobby') {
-            showToast("Selles toas mäng juba käib!", "error");
-            return;
-          }
-          if ((data.lobbyPlayers || []).length >= 4) {
-            showToast("Tuba on juba täis (max 4 mängijat)!", "error");
+          if (!snap.exists()) {
+            showToast(`Tuba koodiga ${rawCode} ei leitud!`, "error");
             return;
           }
 
-          const updatedPlayers = [...data.lobbyPlayers, { id: currentUser.uid, name: playerName }];
-          await updateDoc(roomRef, { lobbyPlayers: updatedPlayers });
-        }
+          const data = snap.data();
+          const alreadyIn = (data.lobbyPlayers || []).some(p => p.id === myId);
 
-        appMode = 'multi';
-        currentRoomCode = rawCode;
-        window.location.hash = `room=${rawCode}`;
-        subscribeToRoom(rawCode);
+          if (!alreadyIn) {
+            if (data.status !== 'lobby') {
+              showToast("Selles toas mäng juba käib!", "error");
+              return;
+            }
+            if ((data.lobbyPlayers || []).length >= 4) {
+              showToast("Tuba on juba täis (max 4 mängijat)!", "error");
+              return;
+            }
+
+            const updatedPlayers = [...data.lobbyPlayers, { id: myId, name: playerName }];
+            await updateDoc(roomRef, { lobbyPlayers: updatedPlayers });
+          }
+
+          appMode = 'multi';
+          currentRoomCode = rawCode;
+          updateUrlRoomParam(rawCode);
+          subscribeToRoom(rawCode);
+        } else {
+          // MQTT + BroadcastChannel join handshake
+          appMode = 'multi';
+          currentRoomCode = rawCode;
+          currentRoomData = null;
+          updateUrlRoomParam(rawCode);
+          subscribeToRoom(rawCode);
+
+          showToast(`Otsin tuba ${rawCode}...`, "info");
+          publishRoomPacket(rawCode, {
+            type: 'JOIN_REQUEST',
+            senderId: myId,
+            player: { id: myId, name: playerName }
+          });
+
+          // Retry join request once after 1.2s in case host just connected
+          setTimeout(() => {
+            if (appMode === 'multi' && currentRoomCode === rawCode && !currentRoomData) {
+              publishRoomPacket(rawCode, {
+                type: 'JOIN_REQUEST',
+                senderId: myId,
+                player: { id: myId, name: playerName }
+              });
+            }
+          }, 1200);
+
+          setTimeout(() => {
+            if (appMode === 'multi' && currentRoomCode === rawCode && !currentRoomData) {
+              showToast(`Tuba koodiga ${rawCode} ei vastanud. Kontrolli koodi või veendu, et sõbra ooteruum on avatud.`, "error");
+              leaveToMenu();
+            }
+          }, 6000);
+        }
       } catch (err) {
         console.error(err);
         showToast("Toaga liitumine ebaõnnestus.", "error");
@@ -2121,34 +2194,102 @@
       }
     };
 
-    function subscribeToRoom(roomCode) {
-      if (unsubscribeRoom) unsubscribeRoom();
+    function handleIncomingRelayMessage(msg) {
+      if (!msg || appMode !== 'multi' || !currentRoomCode) return;
+      if (msg.roomCode && msg.roomCode !== currentRoomCode) return;
+      const myId = getLocalPlayerId();
+      if (msg.senderId === myId) return;
 
-      unsubscribeRoom = onSnapshot(
-        getRoomDocRef(roomCode),
-        (docSnap) => {
-          if (!docSnap.exists()) {
-            showToast("Tuba suleti.", "info");
-            leaveToMenu();
-            return;
+      if (msg.type === 'JOIN_REQUEST') {
+        // Host handles incoming join request
+        if (currentRoomData && currentRoomData.hostId === myId) {
+          const exists = currentRoomData.lobbyPlayers.some(p => p.id === msg.player.id);
+          if (!exists) {
+            if (currentRoomData.status !== 'lobby' || currentRoomData.lobbyPlayers.length >= 4) {
+              publishRoomPacket(currentRoomCode, {
+                type: 'JOIN_REJECTED',
+                senderId: myId,
+                targetId: msg.player.id,
+                reason: currentRoomData.status !== 'lobby' ? 'Selles toas mäng juba käib!' : 'Tuba on juba täis!'
+              });
+              return;
+            }
+            currentRoomData.lobbyPlayers.push(msg.player);
+            showToast(`${msg.player.name} liitus lauaga!`, 'success');
+            renderLobbyUI(currentRoomData);
           }
-
-          const data = docSnap.data();
-          if (data.status === 'lobby') {
-            switchScreen('lobby');
-            renderLobbyUI(data);
-          } else if (data.gameState) {
-            gameState = data.gameState;
-            switchScreen('game');
-            renderGameUI();
-            scheduleBotOrAutoActions();
-          }
-        },
-        (err) => {
-          console.error("Snapshot error:", err);
-          showToast("Reaalajas ühendus katkes.", "error");
+          publishRoomPacket(currentRoomCode, {
+            type: 'ROOM_STATE',
+            senderId: myId,
+            roomData: currentRoomData
+          });
         }
-      );
+      } else if (msg.type === 'JOIN_REJECTED' && msg.targetId === myId) {
+        showToast(msg.reason || 'Toaga liitumine ebaõnnestus.', 'error');
+        leaveToMenu();
+      } else if (msg.type === 'ROOM_STATE' && msg.roomData) {
+        const incoming = msg.roomData;
+        // Ignore stale gameState updates
+        if (
+          currentRoomData &&
+          currentRoomData.gameState &&
+          incoming.gameState &&
+          incoming.gameState.updatedAt < currentRoomData.gameState.updatedAt
+        ) {
+          return;
+        }
+        currentRoomData = incoming;
+        if (incoming.status === 'lobby') {
+          switchScreen('lobby');
+          renderLobbyUI(incoming);
+        } else if (incoming.gameState) {
+          gameState = incoming.gameState;
+          switchScreen('game');
+          renderGameUI();
+          scheduleBotOrAutoActions();
+        }
+      }
+    }
+
+    function subscribeToRoom(roomCode) {
+      if (unsubscribeRoom) {
+        unsubscribeRoom();
+        unsubscribeRoom = null;
+      }
+
+      if (transportMode === 'firebase' && db) {
+        unsubscribeRoom = onSnapshot(
+          getRoomDocRef(roomCode),
+          (docSnap) => {
+            if (!docSnap.exists()) {
+              showToast("Tuba suleti.", "info");
+              leaveToMenu();
+              return;
+            }
+
+            const data = docSnap.data();
+            currentRoomData = data;
+            if (data.status === 'lobby') {
+              switchScreen('lobby');
+              renderLobbyUI(data);
+            } else if (data.gameState) {
+              gameState = data.gameState;
+              switchScreen('game');
+              renderGameUI();
+              scheduleBotOrAutoActions();
+            }
+          },
+          (err) => {
+            console.error("Snapshot error:", err);
+            showToast("Reaalajas ühendus katkes.", "error");
+          }
+        );
+      } else {
+        activeMqttTopic = `durak-estonia-club/rooms/${roomCode}`;
+        if (mqttClient && mqttClient.connected) {
+          mqttClient.subscribe(activeMqttTopic, { qos: 1 });
+        }
+      }
     }
 
     function renderLobbyUI(roomData) {
@@ -2156,7 +2297,8 @@
       const players = roomData.lobbyPlayers || [];
       document.getElementById('lobby-player-count').textContent = players.length;
 
-      const isHost = currentUser && roomData.hostId === currentUser.uid;
+      const myId = getLocalPlayerId();
+      const isHost = roomData.hostId === myId;
 
       // Transfer toggle button
       const toggleBtn = document.getElementById('btn-toggle-transfer');
@@ -2206,29 +2348,58 @@
     }
 
     window.toggleTransferSetting = async function () {
-      if (appMode !== 'multi' || !db || !currentRoomCode) return;
-      const roomRef = getRoomDocRef(currentRoomCode);
-      const snap = await getDoc(roomRef);
-      if (!snap.exists()) return;
-      const data = snap.data();
-      if (data.hostId !== currentUser?.uid) return;
-      await updateDoc(roomRef, { allowTransfer: !data.allowTransfer });
+      if (appMode !== 'multi' || !currentRoomCode) return;
+      const myId = getLocalPlayerId();
+
+      if (transportMode === 'firebase' && db) {
+        const roomRef = getRoomDocRef(currentRoomCode);
+        const snap = await getDoc(roomRef);
+        if (!snap.exists()) return;
+        const data = snap.data();
+        if (data.hostId !== myId) return;
+        await updateDoc(roomRef, { allowTransfer: !data.allowTransfer });
+      } else if (currentRoomData && currentRoomData.hostId === myId) {
+        currentRoomData.allowTransfer = !currentRoomData.allowTransfer;
+        renderLobbyUI(currentRoomData);
+        publishRoomPacket(currentRoomCode, {
+          type: 'ROOM_STATE',
+          senderId: myId,
+          roomData: currentRoomData
+        });
+      }
     };
 
     window.hostStartMultiplayerGame = async function () {
-      if (appMode !== 'multi' || !db || !currentRoomCode) return;
-      const roomRef = getRoomDocRef(currentRoomCode);
-      const snap = await getDoc(roomRef);
-      if (!snap.exists()) return;
-      const data = snap.data();
-      if (data.hostId !== currentUser?.uid || (data.lobbyPlayers || []).length < 2) return;
+      if (appMode !== 'multi' || !currentRoomCode) return;
+      const myId = getLocalPlayerId();
 
-      lastTableCount = 0;
-      const newGameState = initializeNewMatchState(data.lobbyPlayers, data.allowTransfer);
-      await updateDoc(roomRef, {
-        status: 'playing',
-        gameState: newGameState
-      });
+      if (transportMode === 'firebase' && db) {
+        const roomRef = getRoomDocRef(currentRoomCode);
+        const snap = await getDoc(roomRef);
+        if (!snap.exists()) return;
+        const data = snap.data();
+        if (data.hostId !== myId || (data.lobbyPlayers || []).length < 2) return;
+
+        lastTableCount = 0;
+        const newGameState = initializeNewMatchState(data.lobbyPlayers, data.allowTransfer);
+        await updateDoc(roomRef, {
+          status: 'playing',
+          gameState: newGameState
+        });
+      } else if (currentRoomData && currentRoomData.hostId === myId && currentRoomData.lobbyPlayers.length >= 2) {
+        lastTableCount = 0;
+        const newGameState = initializeNewMatchState(currentRoomData.lobbyPlayers, currentRoomData.allowTransfer);
+        currentRoomData.status = 'playing';
+        currentRoomData.gameState = newGameState;
+        gameState = newGameState;
+        switchScreen('game');
+        renderGameUI();
+        publishRoomPacket(currentRoomCode, {
+          type: 'ROOM_STATE',
+          senderId: myId,
+          roomData: currentRoomData
+        });
+      }
     };
 
     window.requestRematch = async function () {
@@ -2236,14 +2407,27 @@
         startSinglePlayerGame();
         return;
       }
-      if (appMode === 'multi' && db && currentRoomCode && gameState) {
+      if (appMode === 'multi' && currentRoomCode && gameState) {
         lastTableCount = 0;
         const players = gameState.players.map(p => ({ id: p.id, name: p.name }));
         const newGameState = initializeNewMatchState(players, gameState.allowTransfer);
-        await updateDoc(getRoomDocRef(currentRoomCode), {
-          status: 'playing',
-          gameState: newGameState
-        });
+
+        if (transportMode === 'firebase' && db) {
+          await updateDoc(getRoomDocRef(currentRoomCode), {
+            status: 'playing',
+            gameState: newGameState
+          });
+        } else if (currentRoomData) {
+          currentRoomData.status = 'playing';
+          currentRoomData.gameState = newGameState;
+          gameState = newGameState;
+          renderGameUI();
+          publishRoomPacket(currentRoomCode, {
+            type: 'ROOM_STATE',
+            senderId: getLocalPlayerId(),
+            roomData: currentRoomData
+          });
+        }
       }
     };
 
@@ -2273,6 +2457,11 @@
         unsubscribeRoom();
         unsubscribeRoom = null;
       }
+      if (activeMqttTopic && mqttClient && mqttClient.connected) {
+        mqttClient.unsubscribe(activeMqttTopic);
+      }
+      activeMqttTopic = null;
+      currentRoomData = null;
       if (aiTimeout) clearTimeout(aiTimeout);
       if (autoCollectTimeout) clearTimeout(autoCollectTimeout);
       appMode = 'menu';
@@ -2280,9 +2469,12 @@
       gameState = null;
       selectedHandCardId = null;
       selectedTargetPairIndex = null;
-      if (window.location.hash.startsWith('#room=')) {
-        history.replaceState(null, '', window.location.pathname + window.location.search);
-      }
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.delete('room');
+        url.hash = '';
+        history.replaceState(null, '', url.toString());
+      } catch (e) {}
       switchScreen('menu');
     };
 
@@ -2307,16 +2499,20 @@
         document.getElementById('input-player-name').value = savedName;
       }
 
-      // Check URL hash for direct invite link (#room=XXXXX)
+      // Check URL query (?room=XXXXX) or hash (#room=XXXXX) for direct invite link
+      const urlParams = new URLSearchParams(window.location.search);
+      const queryRoom = urlParams.get('room');
       const hashMatch = window.location.hash.match(/room=([A-Za-z0-9]{5})/);
-      if (hashMatch) {
-        document.getElementById('input-room-code').value = hashMatch[1].toUpperCase();
+      const autoJoinCode = (queryRoom && queryRoom.length === 5 ? queryRoom : hashMatch ? hashMatch[1] : '').toUpperCase();
+
+      if (autoJoinCode) {
+        document.getElementById('input-room-code').value = autoJoinCode;
       }
 
-      await initFirebase();
+      await initMultiplayerTransport();
 
-      if (hashMatch && db && currentUser) {
-        joinMultiplayerRoom(hashMatch[1].toUpperCase());
+      if (autoJoinCode) {
+        joinMultiplayerRoom(autoJoinCode);
       }
     })();
   </script>
